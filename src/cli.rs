@@ -101,6 +101,15 @@ pub enum Commands {
         #[arg(short, long)]
         port: Option<String>,
 
+        /// Serial baud rate for live capture
+        #[arg(
+            short,
+            long,
+            default_value_t = ectool::unilog::DEFAULT_UNILOG_BAUD,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        baud: u32,
+
         /// comdb.txt used for decoding
         #[arg(short, long)]
         comdb: Option<PathBuf>,
@@ -143,8 +152,8 @@ pub enum Commands {
 
 #[cfg(test)]
 mod tests {
-    use super::Cli;
-    use clap::CommandFactory;
+    use super::{Cli, Commands};
+    use clap::{CommandFactory, Parser};
 
     #[test]
     fn public_cli_is_package_only() {
@@ -156,5 +165,39 @@ mod tests {
         assert!(names.contains(&"flash"));
         assert!(!names.contains(&"flash-image"));
         assert!(!names.contains(&"unpack"));
+    }
+
+    #[test]
+    fn unilog_baud_defaults_to_three_megabaud() {
+        let cli = Cli::try_parse_from(["ectool", "unilog", "--port", "serial", "--raw"]).unwrap();
+
+        match cli.command {
+            Commands::Unilog { baud, .. } => {
+                assert_eq!(baud, ectool::unilog::DEFAULT_UNILOG_BAUD)
+            }
+            _ => panic!("expected unilog command"),
+        }
+    }
+
+    #[test]
+    fn unilog_baud_accepts_a_positive_override() {
+        let cli = Cli::try_parse_from([
+            "ectool", "unilog", "--port", "serial", "--baud", "6000000", "--raw",
+        ])
+        .unwrap();
+
+        match cli.command {
+            Commands::Unilog { baud, .. } => assert_eq!(baud, 6_000_000),
+            _ => panic!("expected unilog command"),
+        }
+    }
+
+    #[test]
+    fn unilog_baud_rejects_zero() {
+        let result = Cli::try_parse_from([
+            "ectool", "unilog", "--port", "serial", "--baud", "0", "--raw",
+        ]);
+
+        assert!(result.is_err());
     }
 }

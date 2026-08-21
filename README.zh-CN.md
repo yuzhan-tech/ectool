@@ -114,6 +114,16 @@ ectool unilog \
   --comdb /path/to/comdb.txt
 ```
 
+实时采集默认使用 3000000 波特率。USB CDC 会忽略主机侧的这个设置，但使用物理
+UART 或 USB 转 UART 适配器时，波特率必须与固件配置一致。需要时可显式覆盖：
+
+```sh
+ectool unilog \
+  --port /dev/cu.usbserial \
+  --baud 6000000 \
+  --comdb /path/to/comdb.txt
+```
+
 已采集的数据可以在不连接串口的情况下回放：
 
 ```sh

@@ -249,6 +249,7 @@ fn main() -> Result<()> {
         } => read(&address, &size, &output, &download),
         Commands::Unilog {
             port,
+            baud,
             comdb,
             raw,
             phy,
@@ -262,6 +263,7 @@ fn main() -> Result<()> {
             version_check,
         } => ectool::unilog::run(ectool::unilog::UnilogArgs {
             port,
+            baud,
             comdb,
             raw,
             phy,

@@ -10,10 +10,11 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Baud rate for the UniLog USB CDC interface. EC7xx firmware fixes this
-/// value; the host side passes it through because the `serialport` crate
-/// requires a rate, but USB CDC ACM ignores it at the wire.
-const UNILOG_BAUD: u32 = 921600;
+/// Default baud rate for live UniLog capture.
+///
+/// Physical UART capture must use the rate configured by the firmware. USB CDC
+/// ACM ignores this host-side line-rate setting at the wire.
+pub const DEFAULT_UNILOG_BAUD: u32 = 3_000_000;
 
 /// Stack-scratch buffer for one `serial.read()` call.
 const READ_BUF_SIZE: usize = 4096;
@@ -26,6 +27,7 @@ const LOG_VERSION_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Arguments for the `unilog` subcommand.
 pub struct UnilogArgs {
     pub port: Option<String>,
+    pub baud: u32,
     pub comdb: Option<PathBuf>,
     pub raw: bool,
     pub phy: bool,
@@ -206,11 +208,19 @@ fn hide_unmapped_phy(record: &capture::Record, line: &decode::DecodedLine, show_
     line.unmapped && !show_phy && record.owner_id() <= UNILOG_PHY_OWNER_MAX
 }
 
+fn validate_live_baud(baud: u32) -> Result<()> {
+    if baud == 0 {
+        bail!("live UniLog baud must be greater than zero");
+    }
+    Ok(())
+}
+
 /// Entrypoint for the `unilog` subcommand. Captures the UniLog binary stream
 /// from the device and prints decoded log records.
 pub fn run(args: UnilogArgs) -> Result<()> {
     let UnilogArgs {
         port,
+        baud,
         comdb,
         raw,
         phy,
@@ -241,6 +251,8 @@ pub fn run(args: UnilogArgs) -> Result<()> {
         return replay_from_file(&path, db.as_ref(), raw_mode, show_phy, &filters);
     }
 
+    validate_live_baud(baud)?;
+
     // Note up front (with the other startup logs) rather than mid-stream, so the
     // record output stays clean. Only relevant in decoded mode — raw mode shows
     // PHY records.
@@ -256,9 +268,9 @@ pub fn run(args: UnilogArgs) -> Result<()> {
     let mut port_name =
         port.ok_or_else(|| anyhow::anyhow!("live UniLog capture requires --port <PORT>"))?;
 
-    let mut serial = match open_unilog_port(&port_name) {
+    let mut serial = match open_unilog_port(&port_name, baud) {
         Ok(serial) => {
-            log::info!("Open {}", port_name);
+            log::info!("Open {} at {} baud", port_name, baud);
             serial
         }
         Err(e) => return Err(e),
@@ -313,7 +325,7 @@ pub fn run(args: UnilogArgs) -> Result<()> {
                     e
                 );
                 capture = capture::EpatStreamDecoder::default();
-                let reopened = wait_open_unilog_port(&port_name)?;
+                let reopened = wait_open_unilog_port(&port_name, baud)?;
                 port_name = reopened.0;
                 serial = reopened.1;
                 if version_check {
@@ -400,14 +412,17 @@ fn replay_from_file(
     Ok(())
 }
 
-fn open_unilog_port(port_name: &str) -> Result<Box<dyn serialport::SerialPort>> {
-    serialport::new(port_name, UNILOG_BAUD)
+fn open_unilog_port(port_name: &str, baud: u32) -> Result<Box<dyn serialport::SerialPort>> {
+    serialport::new(port_name, baud)
         .timeout(Duration::from_millis(100))
         .open()
-        .with_context(|| format!("Failed to open UniLog port {}", port_name))
+        .with_context(|| format!("Failed to open UniLog port {port_name} at {baud} baud"))
 }
 
-fn wait_open_unilog_port(port: &str) -> Result<(String, Box<dyn serialport::SerialPort>)> {
+fn wait_open_unilog_port(
+    port: &str,
+    baud: u32,
+) -> Result<(String, Box<dyn serialport::SerialPort>)> {
     loop {
         let is_present = serialport::available_ports()
             .context("Failed to list serial ports")?
@@ -418,9 +433,9 @@ fn wait_open_unilog_port(port: &str) -> Result<(String, Box<dyn serialport::Seri
             continue;
         }
 
-        match open_unilog_port(port) {
+        match open_unilog_port(port, baud) {
             Ok(serial) => {
-                log::info!("Open {}", port);
+                log::info!("Open {} at {} baud", port, baud);
                 return Ok((port.to_string(), serial));
             }
             Err(e) => {
@@ -451,6 +466,12 @@ mod tests {
     #[test]
     fn raw_mode_allows_missing_dictionary() {
         assert_eq!(select_dictionary_source(true, None).unwrap(), None);
+    }
+
+    #[test]
+    fn live_baud_must_be_positive() {
+        validate_live_baud(DEFAULT_UNILOG_BAUD).unwrap();
+        assert!(validate_live_baud(0).is_err());
     }
 
     #[test]

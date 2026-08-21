@@ -128,6 +128,17 @@ ectool unilog \
   --comdb /path/to/comdb.txt
 ```
 
+Live capture defaults to 3000000 baud. USB CDC ignores this host-side setting,
+but a physical UART or USB-to-UART adapter must match the rate configured by
+the firmware. Override it when needed:
+
+```sh
+ectool unilog \
+  --port /dev/cu.usbserial \
+  --baud 6000000 \
+  --comdb /path/to/comdb.txt
+```
+
 Captured data can be replayed without a port:
 
 ```sh
