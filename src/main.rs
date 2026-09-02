@@ -260,7 +260,7 @@ fn main() -> Result<()> {
             file,
             out,
             append,
-            version_check,
+            comdb_version_check,
         } => ectool::unilog::run(ectool::unilog::UnilogArgs {
             port,
             baud,
@@ -274,7 +274,7 @@ fn main() -> Result<()> {
             file,
             out,
             append,
-            version_check,
+            comdb_version_check,
         }),
     }
 }

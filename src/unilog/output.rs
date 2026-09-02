@@ -46,23 +46,6 @@ fn is_tty() -> bool {
     *IS_TTY.get_or_init(|| std::io::stdout().is_terminal())
 }
 
-/// Format a host->device command echo, e.g. `[HH:MM:SS.mmm] TX   ^logversion`.
-/// Tagged `TX` and coloured distinctly so sent commands stand out from received
-/// log records.
-pub fn render_tx(command: &str) -> String {
-    let ts = ts_now();
-    let color = if is_tty() { "\x1b[36m" } else { "" }; // cyan
-    format!(
-        "{color}[{ts:>width$}] {tag:<3}  {command}{reset}",
-        color = color,
-        ts = ts,
-        tag = "TX",
-        command = command,
-        reset = reset(),
-        width = TS_WIDTH
-    )
-}
-
 /// Format a record as `[HH:MM:SS.mmm] raw(O/M/S, len=N) <hex>`.
 pub fn render_raw(record: &Record) -> String {
     let ts = ts_now();

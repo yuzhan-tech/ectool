@@ -114,6 +114,10 @@ ectool unilog \
   --comdb /path/to/comdb.txt
 ```
 
+实时解码采集默认会探测设备的 COMDB 版本；版本无法获取或不匹配时会发出警告并继续。
+使用 `--comdb-version-check strict` 可在这种情况下停止，使用
+`--comdb-version-check off` 可跳过探测。
+
 实时采集默认使用 3000000 波特率。USB CDC 会忽略主机侧的这个设置，但使用物理
 UART 或 USB 转 UART 适配器时，波特率必须与固件配置一致。需要时可显式覆盖：
 

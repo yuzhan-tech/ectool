@@ -128,6 +128,11 @@ ectool unilog \
   --comdb /path/to/comdb.txt
 ```
 
+For live decoded capture, the default COMDB version policy probes the device and
+warns if the version is unavailable or does not match. Use
+`--comdb-version-check strict` to stop instead, or
+`--comdb-version-check off` to skip the probe.
+
 Live capture defaults to 3000000 baud. USB CDC ignores this host-side setting,
 but a physical UART or USB-to-UART adapter must match the rate configured by
 the firmware. Override it when needed:

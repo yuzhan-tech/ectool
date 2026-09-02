@@ -23,6 +23,27 @@ const READ_BUF_SIZE: usize = 4096;
 /// comes back as a UniLog record (`"LOGVERSION : %s"`), not a plain AT response.
 const LOG_VERSION_COMMAND: &[u8] = b"^logversion\r\n";
 const LOG_VERSION_TIMEOUT: Duration = Duration::from_millis(1500);
+const LOG_VERSION_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Policy for comparing the live device's UniLog DB version with the COMDB.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+pub enum ComdbVersionCheck {
+    /// Probe when possible, but warn and continue if the version cannot be
+    /// checked or does not match.
+    #[default]
+    Default,
+    /// Require the device and COMDB versions to be present and equal.
+    Strict,
+    /// Do not probe or compare versions.
+    Off,
+}
+
+impl ComdbVersionCheck {
+    fn enabled(self) -> bool {
+        self != Self::Off
+    }
+}
 
 /// Arguments for the `unilog` subcommand.
 pub struct UnilogArgs {
@@ -38,7 +59,7 @@ pub struct UnilogArgs {
     pub file: Option<PathBuf>,
     pub out: Option<PathBuf>,
     pub append: bool,
-    pub version_check: bool,
+    pub comdb_version_check: ComdbVersionCheck,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,15 +144,45 @@ fn validate_log_version(device_version: &str, db: &comdb::Comdb) -> Result<()> {
     }
 }
 
-/// Probe the device's UniLog DB version with `at^logversion` — best effort.
+fn handle_version_check_issue(policy: ComdbVersionCheck, error: anyhow::Error) -> Result<()> {
+    match policy {
+        ComdbVersionCheck::Default => {
+            log::warn!("{error}");
+            Ok(())
+        }
+        ComdbVersionCheck::Strict => Err(error),
+        ComdbVersionCheck::Off => Ok(()),
+    }
+}
+
+fn validate_version_check_context(
+    policy: ComdbVersionCheck,
+    has_comdb: bool,
+    replay: bool,
+) -> Result<()> {
+    if policy != ComdbVersionCheck::Strict {
+        return Ok(());
+    }
+    if replay {
+        bail!("--comdb-version-check strict requires live capture; it cannot check --file replay")
+    }
+    if !has_comdb {
+        bail!("--comdb-version-check strict requires decoded mode with --comdb")
+    }
+    Ok(())
+}
+
+/// Probe the device's UniLog DB version with `at^logversion`.
 ///
 /// The reply (when it comes) is a UniLog record `"LOGVERSION : <hex>"` emitted by
 /// `logToolCommandHandle` in the SDK, not a plain AT response. In practice many
 /// firmware builds never answer: the USB UniLog endpoint can be IN-only, so
 /// the downlink command never reaches the handler. EPAT itself sends the command
-/// repeatedly, gets no reply, and proceeds anyway. We mirror that: warn on no
-/// reply or a mismatch, but never abort the capture. Records seen while waiting
-/// are printed so no data is lost.
+/// repeatedly, gets no reply, and proceeds anyway. The default policy mirrors
+/// that behavior; strict policy returns an error on missing metadata, no reply,
+/// or a mismatch. Records seen while waiting are printed so no data is lost.
+/// Their terminal output is deferred until after the probe so an existing log
+/// backlog cannot consume the version-check deadline through stdout writes.
 fn verify_device_log_version(
     serial: &mut dyn serialport::SerialPort,
     db: &comdb::Comdb,
@@ -139,28 +190,47 @@ fn verify_device_log_version(
     out_file: &mut Option<File>,
     show_phy: bool,
     filters: &filter::Filters,
+    policy: ComdbVersionCheck,
 ) -> Result<()> {
     let Some(expected) = db.db_version() else {
-        log::warn!("comdb has no DbVersion block; skipping UniLog DB version check");
-        return Ok(());
+        return handle_version_check_issue(
+            policy,
+            anyhow::anyhow!("comdb has no DbVersion block; skipping UniLog DB version check"),
+        );
     };
 
-    serial
-        .write_all(LOG_VERSION_COMMAND)
-        .context("write logversion command")?;
-    serial.flush().context("flush logversion command")?;
-    let cmd = String::from_utf8_lossy(LOG_VERSION_COMMAND);
-    println!("{}", output::render_tx(cmd.trim_end()));
-
     let deadline = Instant::now() + LOG_VERSION_TIMEOUT;
+    let mut next_attempt = Instant::now();
+    let mut attempts = 0u32;
     let mut buf = [0u8; READ_BUF_SIZE];
+    let mut deferred_lines = Vec::new();
 
     while Instant::now() < deadline {
+        let now = Instant::now();
+        if now >= next_attempt {
+            let send_result = serial
+                .write_all(LOG_VERSION_COMMAND)
+                .context("write logversion command")
+                .and_then(|()| serial.flush().context("flush logversion command"));
+            if let Err(error) = send_result {
+                print_deferred_lines(&mut deferred_lines);
+                return Err(error);
+            }
+            attempts += 1;
+            next_attempt = now + LOG_VERSION_RETRY_INTERVAL;
+            if attempts > 1 {
+                log::debug!("Retried ^logversion probe (attempt {attempts})");
+            }
+        }
+
         match serial.read(&mut buf) {
             Ok(n) if n > 0 => {
                 let chunk = &buf[..n];
                 if let Some(f) = out_file.as_mut() {
-                    f.write_all(chunk).context("write --out file")?;
+                    if let Err(error) = f.write_all(chunk).context("write --out file") {
+                        print_deferred_lines(&mut deferred_lines);
+                        return Err(error);
+                    }
                 }
 
                 let records = capture.feed(chunk);
@@ -169,11 +239,12 @@ fn verify_device_log_version(
                     if let Some(version) = extract_log_version(&line.body) {
                         // Show the device's LOGVERSION response like any record,
                         // then compare quietly — only a mismatch is worth a log.
-                        println!("{}", output::render_decoded(&line));
-                        if let Err(e) = validate_log_version(&version, db) {
-                            log::warn!("{e}");
-                        }
-                        return Ok(());
+                        deferred_lines.push(output::render_decoded(&line));
+                        print_deferred_lines(&mut deferred_lines);
+                        return match validate_log_version(&version, db) {
+                            Ok(()) => Ok(()),
+                            Err(error) => handle_version_check_issue(policy, error),
+                        };
                     }
                     if hide_unmapped_phy(rec, &line, show_phy) {
                         continue;
@@ -181,21 +252,33 @@ fn verify_device_log_version(
                     if !filters.accepts(rec, &line) {
                         continue;
                     }
-                    println!("{}", output::render_decoded(&line));
+                    deferred_lines.push(output::render_decoded(&line));
                 }
             }
             Ok(_) => {}
             Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(e) => return Err(e).context("read at^logversion response"),
+            Err(e) => {
+                print_deferred_lines(&mut deferred_lines);
+                return Err(e).context("read at^logversion response");
+            }
         }
     }
 
-    log::warn!(
-        "Device did not report a UniLog DB version (this firmware may not answer \
-         ^logversion); proceeding with comdb {}",
-        expected
-    );
-    Ok(())
+    print_deferred_lines(&mut deferred_lines);
+    handle_version_check_issue(
+        policy,
+        anyhow::anyhow!(
+            "Device did not report a UniLog DB version (this firmware may not answer \
+             ^logversion); expected comdb {expected} after {attempts} attempts over {:.3}s",
+            LOG_VERSION_TIMEOUT.as_secs_f64()
+        ),
+    )
+}
+
+fn print_deferred_lines(lines: &mut Vec<String>) {
+    for line in lines.drain(..) {
+        println!("{line}");
+    }
 }
 
 /// Owner IDs 0 (PHY_ONLINE) and 1 (PHY_OFFLINE) are the PHY layer. PHY records
@@ -231,7 +314,7 @@ pub fn run(args: UnilogArgs) -> Result<()> {
         file,
         out,
         append,
-        version_check,
+        comdb_version_check,
     } = args;
 
     let dictionary_source = select_dictionary_source(raw, comdb)?;
@@ -239,6 +322,7 @@ pub fn run(args: UnilogArgs) -> Result<()> {
         .as_ref()
         .map(load_dictionary)
         .transpose()?;
+    validate_version_check_context(comdb_version_check, db.is_some(), file.is_some())?;
     let raw_mode = raw;
     let show_phy = phy;
 
@@ -278,7 +362,7 @@ pub fn run(args: UnilogArgs) -> Result<()> {
 
     let mut buf = [0u8; READ_BUF_SIZE];
     let mut capture = capture::EpatStreamDecoder::default();
-    if version_check {
+    if comdb_version_check.enabled() {
         if let Some(ref db) = db {
             verify_device_log_version(
                 serial.as_mut(),
@@ -287,6 +371,7 @@ pub fn run(args: UnilogArgs) -> Result<()> {
                 &mut out_file,
                 show_phy,
                 &filters,
+                comdb_version_check,
             )?;
         }
     }
@@ -328,7 +413,7 @@ pub fn run(args: UnilogArgs) -> Result<()> {
                 let reopened = wait_open_unilog_port(&port_name, baud)?;
                 port_name = reopened.0;
                 serial = reopened.1;
-                if version_check {
+                if comdb_version_check.enabled() {
                     if let Some(ref db) = db {
                         verify_device_log_version(
                             serial.as_mut(),
@@ -337,6 +422,7 @@ pub fn run(args: UnilogArgs) -> Result<()> {
                             &mut out_file,
                             show_phy,
                             &filters,
+                            comdb_version_check,
                         )?;
                     }
                 }
@@ -553,6 +639,43 @@ DbVersion
         assert!(err.to_string().contains("mismatch"));
         assert!(err.to_string().contains("0x11111111"));
         assert!(err.to_string().contains("0x09573d6f"));
+    }
+
+    #[test]
+    fn version_check_issue_policy_warns_by_default_and_errors_in_strict_mode() {
+        handle_version_check_issue(
+            ComdbVersionCheck::Default,
+            anyhow::anyhow!("version unavailable"),
+        )
+        .unwrap();
+        handle_version_check_issue(
+            ComdbVersionCheck::Off,
+            anyhow::anyhow!("version unavailable"),
+        )
+        .unwrap();
+
+        let err = handle_version_check_issue(
+            ComdbVersionCheck::Strict,
+            anyhow::anyhow!("version unavailable"),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "version unavailable");
+    }
+
+    #[test]
+    fn strict_version_check_requires_live_decoded_capture() {
+        validate_version_check_context(ComdbVersionCheck::Strict, true, false).unwrap();
+
+        let replay =
+            validate_version_check_context(ComdbVersionCheck::Strict, true, true).unwrap_err();
+        assert!(replay.to_string().contains("live capture"));
+
+        let raw =
+            validate_version_check_context(ComdbVersionCheck::Strict, false, false).unwrap_err();
+        assert!(raw.to_string().contains("--comdb"));
+
+        validate_version_check_context(ComdbVersionCheck::Default, false, true).unwrap();
+        validate_version_check_context(ComdbVersionCheck::Off, false, true).unwrap();
     }
 
     #[test]

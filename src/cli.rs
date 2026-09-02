@@ -145,8 +145,13 @@ pub enum Commands {
         #[arg(long)]
         append: bool,
 
-        #[arg(long)]
-        version_check: bool,
+        /// COMDB version policy for live capture
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = ectool::unilog::ComdbVersionCheck::Default
+        )]
+        comdb_version_check: ectool::unilog::ComdbVersionCheck,
     },
 }
 
@@ -154,6 +159,7 @@ pub enum Commands {
 mod tests {
     use super::{Cli, Commands};
     use clap::{CommandFactory, Parser};
+    use ectool::unilog::ComdbVersionCheck;
 
     #[test]
     fn public_cli_is_package_only() {
@@ -196,6 +202,61 @@ mod tests {
     fn unilog_baud_rejects_zero() {
         let result = Cli::try_parse_from([
             "ectool", "unilog", "--port", "serial", "--baud", "0", "--raw",
+        ]);
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn unilog_comdb_version_check_defaults_to_default() {
+        let cli = Cli::try_parse_from(["ectool", "unilog", "--port", "serial", "--raw"]).unwrap();
+
+        match cli.command {
+            Commands::Unilog {
+                comdb_version_check,
+                ..
+            } => assert_eq!(comdb_version_check, ComdbVersionCheck::Default),
+            _ => panic!("expected unilog command"),
+        }
+    }
+
+    #[test]
+    fn unilog_comdb_version_check_accepts_all_modes() {
+        for (value, expected) in [
+            ("default", ComdbVersionCheck::Default),
+            ("strict", ComdbVersionCheck::Strict),
+            ("off", ComdbVersionCheck::Off),
+        ] {
+            let cli = Cli::try_parse_from([
+                "ectool",
+                "unilog",
+                "--port",
+                "serial",
+                "--raw",
+                "--comdb-version-check",
+                value,
+            ])
+            .unwrap();
+
+            match cli.command {
+                Commands::Unilog {
+                    comdb_version_check,
+                    ..
+                } => assert_eq!(comdb_version_check, expected),
+                _ => panic!("expected unilog command"),
+            }
+        }
+    }
+
+    #[test]
+    fn unilog_rejects_the_old_version_check_flag() {
+        let result = Cli::try_parse_from([
+            "ectool",
+            "unilog",
+            "--port",
+            "serial",
+            "--raw",
+            "--version-check",
         ]);
 
         assert!(result.is_err());
