@@ -158,15 +158,13 @@ pub enum Commands {
         /// New output file; an existing file is never overwritten
         #[arg(short, long)]
         output: PathBuf,
-
         #[command(flatten)]
         download: DownloadArgs,
     },
-
     /// Capture or replay EigenComm UniLog records
     Unilog {
         /// Explicit UniLog serial port; required for live capture
-        #[arg(short, long)]
+        #[arg(short, long, required_unless_present = "decode")]
         port: Option<String>,
 
         /// Serial baud rate for live capture
@@ -202,23 +200,19 @@ pub enum Commands {
         #[arg(long, value_delimiter = ',')]
         level: Vec<String>,
 
-        /// Replay a captured byte file instead of opening a live port
-        #[arg(short = 'f', long)]
-        file: Option<PathBuf>,
+        /// Decode an existing binary capture (no live connection)
+        #[arg(long, conflicts_with_all = ["port", "baud", "out_file", "append", "comdb_version_check"])]
+        decode: Option<PathBuf>,
 
         /// Write captured bytes to this file
-        #[arg(short, long)]
-        out: Option<PathBuf>,
+        #[arg(short = 'o', long)]
+        out_file: Option<PathBuf>,
 
-        #[arg(long)]
+        #[arg(long, requires = "out_file")]
         append: bool,
 
-        /// COMDB version policy for live capture
-        #[arg(
-            long,
-            value_enum,
-            default_value_t = ectool::unilog::ComdbVersionCheck::Default
-        )]
+        /// COMDB version policy for live decoded capture
+        #[arg(long, value_enum, default_value_t = ectool::unilog::ComdbVersionCheck::Default)]
         comdb_version_check: ectool::unilog::ComdbVersionCheck,
     },
 }
@@ -353,6 +347,39 @@ mod tests {
     }
 
     #[test]
+    fn unilog_keeps_one_command_with_distinct_live_and_offline_flags() {
+        assert!(Cli::try_parse_from(["ectool", "unilog", "--decode", "capture", "--raw"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "ectool",
+            "unilog",
+            "--port",
+            "serial",
+            "--raw",
+            "--out-file",
+            "capture"
+        ])
+        .is_ok());
+        for extra in [
+            vec!["--port", "serial"],
+            vec!["--out-file", "capture"],
+            vec!["--baud", "115200"],
+            vec!["--comdb-version-check", "strict"],
+        ] {
+            let mut args = vec!["ectool", "unilog", "--decode", "input", "--raw"];
+            args.extend(extra);
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        for extra in [
+            vec!["--file", "capture"],
+            vec!["--out", "capture"],
+            vec!["--append"],
+        ] {
+            let mut args = vec!["ectool", "unilog", "--port", "serial", "--raw"];
+            args.extend(extra);
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
+    #[test]
     fn unilog_comdb_version_check_defaults_to_default() {
         let cli = Cli::try_parse_from(["ectool", "unilog", "--port", "serial", "--raw"]).unwrap();
 
@@ -405,5 +432,11 @@ mod tests {
         ]);
 
         assert!(result.is_err());
+    }
+    #[test]
+    fn live_unilog_requires_an_explicit_serial_port() {
+        assert!(Cli::try_parse_from(["ectool", "unilog", "--raw"]).is_err());
+        assert!(Cli::try_parse_from(["ectool", "unilog", "--port", "serial", "--raw"]).is_ok());
+        assert!(Cli::try_parse_from(["ectool", "unilog", "--decode", "capture", "--raw"]).is_ok());
     }
 }

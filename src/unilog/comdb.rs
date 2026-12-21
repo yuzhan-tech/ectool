@@ -1,4 +1,4 @@
-//! Parse a comdb.txt produced by the ec7xx-csdk PrePass tool.
+//! Parse a UniLog comdb.txt log database.
 //!
 //! Row layout (comma-separated, 9 fields):
 //! `<mod_key>,<swLogID>,<u1>,<u2>,<owner>,<module>,<site>,<level>,<orig_call>`

@@ -199,3 +199,31 @@ fn interactive_refuses_piped_io_and_dump_never_overwrites_host_output() {
     assert!(stderr(&output).contains("already exists"));
     assert_eq!(fs::read(&dump).unwrap(), b"keep");
 }
+
+#[test]
+fn explicit_raw_write_warns_once_and_offline_unilog_accepts_the_new_flag() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("image.bin");
+    let agent = temp.path().join("missing-agent");
+    fs::write(&path, [1, 2, 3, 4]).unwrap();
+    let output = run(&[
+        "flash-image",
+        path.to_str().unwrap(),
+        "--unsafe",
+        "--image-type",
+        "flex-file",
+        "--storage",
+        "cp-flash",
+        "--address",
+        "0x1234",
+        "--agentboot",
+        agent.to_str().unwrap(),
+    ]);
+    assert_eq!(stderr(&output).matches("WARNING: Raw address").count(), 1);
+    assert!(stderr(&output).contains("cp-flash, address 0x00001234 (unchanged)"));
+    assert!(stderr(&output).contains("Failed to read agentboot"));
+    let empty = temp.path().join("empty.capture");
+    fs::write(&empty, []).unwrap();
+    let output = run(&["unilog", "--decode", empty.to_str().unwrap(), "--raw"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}

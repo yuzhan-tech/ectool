@@ -3,7 +3,6 @@
 //! `parse_records` handles already-unpacked records, each prefixed by a 32-bit
 //! little-endian header carrying owner/mod/sub/payLoadLen. `EpatStreamDecoder`
 //! handles the packed stream that EPAT receives before those records exist.
-//! See debug_trace.h in the ec7xx-csdk for the authoritative record bit layout.
 
 /// Maximum payload length per the UniLog spec (11-bit field).
 pub const MAX_PAYLOAD_LEN: usize = 2047;
@@ -53,7 +52,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Owner IDs known to be in use. Headers carrying owner IDs outside this set
-/// are treated as a resync trigger. Update if the SDK adds new owners.
+/// are treated as a resync trigger. Update if the firmware adds new owners.
 const KNOWN_OWNERS_MASK: u32 = (1 << 0)  // PHY_ONLINE
     | (1 << 1)                            // PHY_OFFLINE
     | (1 << 2)                            // PLAT_AP

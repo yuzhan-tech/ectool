@@ -20,7 +20,7 @@ pub const DEFAULT_UNILOG_BAUD: u32 = 3_000_000;
 /// Stack-scratch buffer for one `serial.read()` call.
 const READ_BUF_SIZE: usize = 4096;
 /// EPAT sends `at^logversion\r\n` (note the CRLF) on the same port; the device's
-/// `logToolCommandHandle` matches the `^logversion` substring. The reply, if any,
+/// log command handler matches the `^logversion` substring. The reply, if any,
 /// comes back as a UniLog record (`"LOGVERSION : %s"`), not a plain AT response.
 const LOG_VERSION_COMMAND: &[u8] = b"^logversion\r\n";
 const LOG_VERSION_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -142,18 +142,20 @@ fn open_out_file(path: &Path, append: bool) -> Result<File> {
             .create(true)
             .append(true)
             .open(path)
-            .with_context(|| format!("Failed to open --out {}", path.display()));
+            .with_context(|| format!("Failed to open --out-file {}", path.display()));
     }
 
     match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(file) => Ok(file),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             bail!(
-                "--out {} already exists; pass --append to append",
+                "--out-file {} already exists; pass --append to append",
                 path.display()
             )
         }
-        Err(err) => Err(err).with_context(|| format!("Failed to create --out {}", path.display())),
+        Err(err) => {
+            Err(err).with_context(|| format!("Failed to create --out-file {}", path.display()))
+        }
     }
 }
 
@@ -210,7 +212,7 @@ fn validate_version_check_context(
         return Ok(());
     }
     if replay {
-        bail!("--comdb-version-check strict requires live capture; it cannot check --file replay")
+        bail!("--comdb-version-check strict requires live capture; it cannot check --decode replay")
     }
     if !has_comdb {
         bail!("--comdb-version-check strict requires decoded mode with --comdb")
@@ -226,7 +228,7 @@ struct ProbeControl<'a> {
 /// Probe the device's UniLog DB version with `at^logversion`.
 ///
 /// The reply (when it comes) is a UniLog record `"LOGVERSION : <hex>"` emitted by
-/// `logToolCommandHandle` in the SDK, not a plain AT response. In practice many
+/// the device's log command handler, not a plain AT response. In practice many
 /// firmware builds never answer: the USB UniLog endpoint can be IN-only, so
 /// the downlink command never reaches the handler. EPAT itself sends the command
 /// repeatedly, gets no reply, and proceeds anyway. The default policy mirrors
@@ -288,7 +290,7 @@ fn verify_device_log_version(
             Ok(n) if n > 0 => {
                 let chunk = &buf[..n];
                 if let Some(f) = out_file.as_mut() {
-                    if let Err(error) = f.write_all(chunk).context("write --out file") {
+                    if let Err(error) = f.write_all(chunk).context("write --out-file file") {
                         print_deferred_lines(&mut deferred_lines);
                         return Err(error);
                     }
@@ -495,7 +497,7 @@ fn run_inner(
             Ok(n) => {
                 let chunk = &buf[..n];
                 if let Some(f) = out_file.as_mut() {
-                    f.write_all(chunk).context("write --out file")?;
+                    f.write_all(chunk).context("write --out-file file")?;
                 }
                 let records = capture.feed(chunk);
                 for rec in &records {
@@ -560,7 +562,7 @@ fn run_inner(
 }
 
 /// Replay a captured byte file through the same decode pipeline as the live
-/// path, so a `--out` capture (or an EPAT `RecvDump/*.bin` dump) can be decoded
+/// path, so a `--out-file` capture (or an EPAT `RecvDump/*.bin` dump) can be decoded
 /// offline. EPAT dump framing is stripped automatically when present.
 fn replay_from_file(
     path: &Path,
