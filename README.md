@@ -3,17 +3,9 @@
 English | [简体中文](README.zh-CN.md)
 
 `ectool` is a generic command-line flasher and UniLog decoder for modules based
-on EigenComm chips. It accepts EigenComm `.binpkg` firmware packages without
-module-vendor packaging, script, trace, or runtime-port conventions.
-
-## Safety and device selection
-
-- The only automatically detected USB device is the EigenComm download port
-  `17D1:0001`.
-- AT and UniLog ports are never inferred. Supply them explicitly.
-- Every operation that loads an agent requires `--agentboot`. No agentboot
-  binaries are included because they are chip-, revision-, and
-  transport-specific.
+on EigenComm chips. It validates fcelf firmware packages by content, including
+supported `.binpkg` and `.hbinpkg` files. Outer vendor archives such as `.soc`
+are not firmware packages for this tool.
 
 ## Build
 
@@ -21,81 +13,98 @@ module-vendor packaging, script, trace, or runtime-port conventions.
 cargo build --release
 ```
 
-The executable is written to `target/release/ectool`.
+The executable is written to `target/release/ectool`. See the
+[CLI migration notes](docs/cli-migration.md) for command and selection changes.
 
-## Use as a Rust library
+## Device selection and unresolved raw-access risks
 
-`ectool` is also the reusable implementation of the EigenComm download workflow.
-Its crate-root API accepts an already selected/open serial port and
-caller-provided AgentBoot bytes, then owns DLBOOT/AgentBoot synchronization,
-image transfer, read, erase, explicit reset, and recovery reset behavior.
-Package planning maps only generic BL/AP/CP entries; LuatOS archives, LuaDB,
-scripts, and vendor runtime-port behavior remain application-owned.
+Download-port auto-detection accepts only the EigenComm `17D1:0001` device.
+AT and UniLog serial ports are explicit caller choices. Every operation loading
+AgentBoot requires caller-supplied `--agentboot` bytes matching the chip,
+revision, and transport; no AgentBoot binaries are included.
 
-Until a downstream-ready release is tagged, consume the crate as a pinned Git
-dependency using a full reviewed commit:
+**Raw-address interpretation and AP/CP erase/dump storage selection are not yet
+verified across agents/chips. Physical flash capacity is UNKNOWN.** Ectool does
+not discover it from AgentBoot. An entry's declared allocation is not total
+capacity, and an arbitrary AgentBoot cannot be assumed to report mappings or
+capacity automatically. A filename, USB ID, allocation, or address threshold
+does not establish capacity. Agents cannot be assumed to reject every wrong or
+out-of-range request. Wrong address/storage interpretation can read, modify, or
+erase an unintended region; an agent success response does not prove the
+intended destination. Read the [risk warning and research TODO](docs/address-storage-todo.md).
 
-```toml
-ectool_core = {
-    package = "ectool",
-    git = "https://github.com/yuzhan-tech/ectool.git",
-    rev = "<full-release-commit>"
-}
-```
+`--address` is passed through unchanged. Package flashing uses each selected
+entry's declared address for BL, AP, CP, and PKGFLX; standalone writes, dump, and
+erase also use the supplied address without translation. Ectool does not add or
+subtract an XIP base, nor replace BL/CP entry addresses with zero. The caller or
+package must supply an address understood by the chosen agent. This policy does
+not establish a universal storage-relative or absolute-address contract.
+Existing image-kind/storage rules remain; erase and dump have no implemented
+AP/CP storage selector. Hardware interpretation and capacity remain unverified.
 
-Use `default-features = false` for a flashing-only dependency that does not need
-the command-line adapter or UniLog decoder. A local Cargo patch is suitable
-while developing two repositories together, but a released consumer must not
-require a sibling `../ectool` checkout.
+`--wait` polls OS port enumeration only, every 100 ms. An already-enumerated
+USB-to-UART adapter returns immediately even if the module is off. It does not
+control BootROM synchronization or total operation time. For an externally
+controlled USB-to-UART workflow, enter download mode, wait the configured delay,
+then invoke ectool. Port discovery does not implement a readiness policy.
 
-The crate documentation contains a complete custom-image example using
-`FlashSession`. A downstream package format may add its own metadata and
-compatibility rules; resolve those before opening the download port and
-starting the generic session.
+## Inspect and flash a package
 
-## Flash a `.binpkg`
-
-If the module is running normally, pass its AT port. The tool sends the exact
-command `AT+ECRST=delay,99`, waits for `17D1:0001`, loads the supplied USB
-agentboot, and flashes the package:
-
-```sh
-ectool flash firmware.binpkg \
-  --agentboot /path/to/agentboot_usb.bin \
-  --at-port /dev/cu.module-at
-```
-
-If the device is already in download mode, omit `--at-port`:
+Inspect all entries, including metadata, before choosing firmware:
 
 ```sh
-ectool flash firmware.binpkg \
+ectool inspect firmware.hbinpkg
+```
+
+The listing includes stable zero-based indices, exact names, class,
+flashability, storage, package address, resolved target, payload size, and
+**declared allocation**. It reports physical capacity as UNKNOWN. A resolved
+target describes the current software convention, not a hardware guarantee.
+
+```sh
+# Default: all supported BL/AP/CP/PKGFLX firmware, in original package order
+ectool flash firmware.hbinpkg --agentboot /path/to/agentboot_usb.bin
+
+# Exact, case-sensitive names; repeat options or use comma lists
+ectool flash firmware.hbinpkg --entry ap_application,ap_updater \
+  --agentboot /path/to/agentboot_usb.bin
+
+# Stable indices can disambiguate duplicate names; union with named entries
+ectool flash firmware.hbinpkg --entry-index 3,4 \
+  --agentboot /path/to/agentboot_usb.bin
+
+# Class selection is mutually exclusive with name/index selection
+ectool flash firmware.hbinpkg --class bl,ap,cp \
+  --agentboot /path/to/agentboot_usb.bin
+
+# Terminal checkbox selector: all supported firmware checked initially
+ectool flash firmware.hbinpkg --interactive \
   --agentboot /path/to/agentboot_usb.bin
 ```
 
-Select an explicit download port when multiple `17D1:0001` devices are
-connected:
+PKGFLX is a generic EigenComm FlexFile image class. Embedded JSON/INI and known
+configuration entries are metadata and cannot be selected for flashing.
+Unsupported loadable entries are reported; default selection refuses them.
+Select supported entries explicitly to exclude unsupported firmware. Duplicate
+names require `--entry-index`. Selection unions keep original package order.
+The complete selected plan is validated before device I/O, including payload
+sizes, declared allocations, target overflow, and overlapping write ranges.
+This does not validate physical capacity or board compatibility.
+
+`--interactive` cannot be combined with name/index/class filters. It requires a
+terminal for input and display, leaves metadata unselectable, and asks for
+confirmation after showing the selected plan. Declining, cancelling, or choosing
+nothing stops before opening the port. Noninteractive package flashing shows
+the plan and proceeds without an additional prompt.
+
+To enter download mode from running firmware, pass an explicit `--at-port`.
+The existing narrow control sends `AT+ECRST=delay,99`; there is no general `at`
+convenience command. When multiple download devices exist, pass `--port`.
+UART always requires an explicit `--port` and a matching UART AgentBoot:
 
 ```sh
-ectool flash firmware.binpkg \
-  --port /dev/cu.download \
-  --agentboot /path/to/agentboot_usb.bin
-```
-
-## Diagnostic operations
-
-Erase and read operations also require an external agentboot:
-
-```sh
-ectool erase \
-  --address 0x00800000 \
-  --size 0x00100000 \
-  --agentboot /path/to/agentboot_usb.bin
-
-ectool read \
-  --address 0x00800000 \
-  --size 0x1000 \
-  --output dump.bin \
-  --agentboot /path/to/agentboot_usb.bin
+ectool flash firmware.binpkg --port /dev/cu.usbserial \
+  --agentboot /path/to/agentboot_uart.bin
 ```
 
 Without `--transport`, a `17D1:0001` port uses USB and any other port uses UART.
@@ -104,60 +113,165 @@ if the OS does not report the VID/PID of a native USB port. Choosing `uart` on a
 `17D1:0001` port only warns, but a USB AgentBoot can then write corrupted data
 when the package enables dribble download.
 
-For UART download, both the port and matching UART agentboot must be supplied:
+AgentBoot baud resolves as `--agent-baud`, bundled transport-specific
+`_usb.baseini`/`_uart.baseini` `agbaud`, then `921600`. Optional controls retain
+`pullup_qspi=1` and disabled dribble download when absent. No external board
+profile is read. Runtime-device selection and port preparation belong to the
+caller.
+
+UART outer-block lengths follow the dribble bit encoded in the image header.
+With dribble disabled, unaligned addresses still use full 64 KiB blocks; with
+dribble enabled, the first block of an image at least 64 KiB ends at the next
+boundary. Smaller images use one block. A failed image write can leave flash
+erased or partially written, even after an inner transfer was acknowledged;
+image-write errors do not automatically reset the device.
+
+## Low-level operations
+
+`flash-image` and `erase` require explicit `--unsafe` acknowledgment. This flag
+is not an overwrite policy for host files. Raw operations print the address and
+storage risk warning. The following addresses illustrate syntax only; verify
+the actual mapping for your agent/chip before use.
 
 ```sh
-ectool flash firmware.binpkg \
-  --port /dev/cu.usbserial \
-  --agentboot /path/to/agentboot_uart.bin
+ectool flash-image image.bin --unsafe --image-type flex-file \
+  --storage ap-flash --address 0x258000 \
+  --agentboot /path/to/agentboot_usb.bin
+
+ectool erase --unsafe --address 0x00800000 --size 0x1000 \
+  --agentboot /path/to/agentboot_usb.bin
+
+ectool dump --address 0x00800000 --size 0x1000 --output dump.bin \
+  --agentboot /path/to/agentboot_usb.bin
 ```
 
-When the package contains transport-specific `_usb.baseini` or `_uart.baseini`
-entries, `ectool` uses only the entry matching the selected transport.
-AgentBoot baud resolves as `--agent-baud`, bundled `agbaud`, then `921600`. If
-optional controls are absent, the existing AgentBoot `pullup_qspi=1` behavior is
-retained and dribble download is disabled. No external `.baseini` or board
-profile is read.
+Image types are `bootloader`, `ap`, `cp`, and `flex-file`. Standalone image
+storage values `ap-flash` and `cp-flash` retain the existing on-wire image
+identifier and CP storage-marker behavior. Dump is currently the existing
+memory-read operation, not a newly verified flash-relative read. It refuses to
+overwrite an existing output file. Erase/dump do not offer a pretend storage
+selector. There is no `unsafe` namespace, `--yes`, or `--dry-run` option.
 
-A successful protocol exchange proves that the selected operation completed;
-it does not by itself prove that the supplied AgentBoot, package, chip revision,
-module, and board are compatible.
+A successful package/image flash explicitly resets the device. After AgentBoot
+starts, failed diagnostic operations attempt a recovery reset while retaining
+the original error. There is no standalone reset command.
 
 ## UniLog
 
-Live UniLog capture always requires an explicit port:
+UniLog stays one command. Rendered records go to stdout; `--out-file` saves the
+binary stream to a new file. Use `--append` only to append explicitly.
 
 ```sh
-ectool unilog \
-  --port /dev/cu.module-unilog \
-  --comdb /path/to/comdb.txt
+ectool unilog --port /dev/cu.module-unilog --comdb /path/to/comdb.txt \
+  --out-file capture.bin
+
+ectool unilog --decode capture.bin --comdb /path/to/comdb.txt
 ```
 
-For live decoded capture, the default COMDB version policy probes the device and
-warns if the version is unavailable or does not match. Use
-`--comdb-version-check strict` to stop instead, or
-`--comdb-version-check off` to skip the probe.
+Live capture requires an explicit serial `--port`. Offline `--decode FILE`
+conflicts with explicit live
+port/baud, binary output, append, and live version-check options. Use `--raw`
+instead of `--comdb` for undecoded records. Live decoded capture retains the
+`--comdb-version-check default|strict|off` policy: default probes and
+warns on unavailable/mismatched versions, strict stops, and off skips probing.
+Live baud defaults to `3000000`;
+physical UART must match firmware, while USB CDC ignores the host line rate.
+Override it with `--baud` when needed.
 
-Live capture defaults to 3000000 baud. USB CDC ignores this host-side setting,
-but a physical UART or USB-to-UART adapter must match the rate configured by
-the firmware. Override it when needed:
+## Package validation and Rust library
 
-```sh
-ectool unilog \
-  --port /dev/cu.usbserial \
-  --baud 6000000 \
-  --comdb /path/to/comdb.txt
+The parser recognizes supported fcelf `111`/`bpkg` SHA256 headers, both the
+52-byte base layout and known `pkgmode=1` attributes. It checks counts, record
+positions, bounds, string fields, and every payload hash, including unselected
+metadata and parses without retained data. Unknown headers/extensions and all
+trailing bytes/padding are rejected. These strict policies may reject formats
+not yet validated; no unknown-header fallback is used. Payload hashes detect
+corruption and do not authenticate the package or prove compatibility.
+
+The crate-root API owns DLBOOT/AgentBoot synchronization, transfer, memory read,
+erase, explicit reset, and diagnostic recovery reset over a caller-provided
+`FlashTransport`. It extends bounded byte I/O (`Transport`) with input clearing
+and UART baud control; native USB backends do not need to emulate serial ports.
+`FlashSession::start` remains the existing serial wrapper, retaining its timeout,
+control-line state and platform write pacing. Use `start_with_transport` for a
+caller-opened backend:
+
+```rust,no_run
+use ectool::{AgentBootConfig, FlashSession, FlashTransport, ImageTarget, TransferConfig};
+
+fn flash(
+    transport: Box<dyn FlashTransport>,
+    agent: AgentBootConfig<'_>,
+    transfer: TransferConfig,
+    target: ImageTarget<'_>,
+    data: &[u8],
+) -> anyhow::Result<()> {
+    let mut session = FlashSession::start_with_transport(transport, agent, transfer)?;
+    session.flash_image(target, data, None)?;
+    session.finish_reset()
+}
 ```
 
-Captured data can be replayed without a port:
+Configure finite read/write timeouts before handing over the transport. USB
+sessions never request a baud change; UART sessions require working baud control.
+Input clearing must discard backend-buffered stale bytes within the timeout.
+The default frame writer supports short writes and flushes buffered output;
+backend pacing is configurable by implementing `write_frame`. The serial adapter
+retains the existing serial-only 64-byte write pacing on non-Windows hosts.
+Device discovery, DTR/RTS, opening, and device-specific setup belong to the caller.
+Sessions do not reconnect or restart an interrupted flash. Dropping a session
+performs no I/O; failed image writes do not automatically reset. Failed diagnostic
+reads/erases retain their existing recovery-reset behavior.
 
-```sh
-ectool unilog --file capture.bin --comdb /path/to/comdb.txt
+Use `default-features = false` for flashing without CLI/UniLog. Package APIs expose
+classification, exact/index selection, and planning; `PackageSelection` includes
+`pkgflx`. Device-specific descriptors, port adapters, and product profiles belong
+to companion applications.
+
+## Caller-provided runtime transports
+
+The library exposes `Transport` (`Read + Write + Send` with bounded I/O timeouts),
+`Connector` (connection and reconnection policy), and `CancellationToken`.
+They contain no USB descriptors, device profiles, discovery rules or native USB
+backend. A caller can implement them for any suitable byte transport without
+implementing the `SerialPort` interface.
+
+- `serial::at::enter_download_mode_with_transport(&mut dyn Transport)` sends the
+  existing download-entry command over an already connected stream.
+- `serial::at::transact(...)` sends one validated command line and receives through
+  a complete terminal response, with a deadline, cancellation and a 64 KiB bound.
+  Device `ERROR` responses are returned as response bytes. All bytes consumed in
+  the final read are returned, including any following unsolicited response.
+- `unilog::run_with_connector(CaptureOptions, &mut dyn Connector, &CancellationToken)`
+  captures and decodes using caller-owned connection policy. It applies filters,
+  preserves binary capture bytes and repeats COMDB checks after reconnection.
+  `CaptureOptions` has no serial-port, baud-rate or replay-file fields.
+
+Existing `enter_download_mode(port, baud)` and `unilog::run(UnilogArgs)` remain
+serial wrappers. The serial wrapper reconnects only to the same supplied port.
+Offline replay remains available through `run` and never opens a transport.
+No new CLI commands or port auto-detection are introduced.
+
+Cancellation is cooperative: capture returns normally when cancelled; an AT
+transaction returns an error. The core checks cancellation between bounded I/O
+calls. Implementations must honor timeouts for read/write/flush, and custom
+connectors must observe cancellation in their own retry loops. Zero-length reads
+mean EOF; temporary lack of data must return `TimedOut` or `WouldBlock`. EOF or a
+hard capture read error drops the old stream before calling `reconnect`.
+Connector failures propagate, so callers choose whether and how long to retry.
+Rendered log records still go to stdout; `CaptureOptions::out` saves binary input.
+
+For example, a caller that implements `Connector` can start live raw-record
+capture without COMDB or serial configuration:
+
+```rust,ignore
+let cancel = ectool::CancellationToken::new();
+let options = ectool::unilog::CaptureOptions {
+    raw: true,
+    ..Default::default()
+};
+ectool::unilog::run_with_connector(options, &mut connector, &cancel)?;
 ```
 
-Use `--raw` instead of `--comdb` to print undecoded records.
-
-There is no standalone reset command. A successful package flash performs its
-normal final reset. After AgentBoot starts, diagnostic erase and read operations
-also attempt a final reset when the operation fails, while preserving the
-original error.
+A cloned cancellation token can be signalled by another thread. Tests use fake
+streams and connectors; no device-specific transport or hardware is required.

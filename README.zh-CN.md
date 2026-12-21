@@ -2,88 +2,91 @@
 
 [English](README.md) | 简体中文
 
-`ectool` 是一个面向 EigenComm 芯片模组的通用命令行烧录与 UniLog
-解码工具。它直接接受 EigenComm `.binpkg` 固件包，不依赖模组厂商特有的
-封装、脚本、日志或运行时串口约定。
+`ectool` 面向 EigenComm 芯片，提供通用烧录与 UniLog 解码功能。固件包按内容
+验证，支持已确认的 fcelf `.binpkg`、`.hbinpkg` 布局，不依赖扩展名。
+`.soc` 等厂商外层压缩包不能直接作为固件包输入。
 
-## 安全与设备选择
-
-- 自动检测仅识别 EigenComm 下载端口 `17D1:0001`。
-- AT 端口和 UniLog 端口不会被自动推断，必须显式指定。
-- 所有需要加载 AgentBoot 的操作都必须传入 `--agentboot`。项目不包含
-  AgentBoot 二进制文件，因为它必须与芯片、BSP 版本和传输方式相匹配。
-
-## 构建
+## 构建与迁移
 
 ```sh
 cargo build --release
 ```
 
-生成的可执行文件位于 `target/release/ectool`。
+可执行文件位于 `target/release/ectool`。命令和选择方式的变化详见
+[CLI 迁移说明](docs/cli-migration.md)。
 
-## 作为 Rust 库使用
+## 设备选择与尚未验证的底层访问风险
 
-`ectool` 同时提供可复用的 EigenComm 下载流程。crate 根目录导出的公共 API
-接收已选择并打开的串口以及调用方提供的 AgentBoot 数据，统一负责 DLBOOT/AgentBoot
-同步、镜像传输、读取、擦除、显式复位和失败恢复复位。通用包规划器只处理
-BL/AP/CP；LuatOS 压缩包、LuaDB、脚本和厂商运行时端口行为仍由上层应用负责。
+下载端口自动发现仅识别 EigenComm `17D1:0001`。AT 和 UniLog 串口必须由
+调用者显式指定。所有需要加载 AgentBoot 的操作都要求提供匹配芯片、版本和
+传输方式的 `--agentboot`，项目不附带 AgentBoot 二进制。
 
-在下游可用版本正式打标签前，请用完整且已审核的提交哈希固定 Git 依赖：
+**原始地址解释以及 AP/CP 擦除、读取的存储选择尚未在不同 AgentBoot 和芯片上
+验证。物理 Flash 总容量仍为 UNKNOWN。** 工具目前不从 AgentBoot 探测容量，
+包条目的 `flash_size` 只是声明的分配空间，不能代表总容量。不能假定任意
+AgentBoot 会自动提供地址映射或容量，也不能根据文件名、USB VID/PID、条目分配量
+或 `0x800000` 阈值推断容量。不能假定所有代理都会拒绝错误或越界访问。
+错误的存储或地址解释可能读取、修改或擦除其他区域；代理返回成功不能证明实际
+访问了预期位置。详见[风险与研究 TODO](docs/address-storage-todo.md)。
 
-```toml
-ectool_core = {
-    package = "ectool",
-    git = "https://github.com/yuzhan-tech/ectool.git",
-    rev = "<full-release-commit>"
-}
-```
+所有操作统一使用 `--address`，地址数值原样传递。包内 BL/AP/CP/PKGFLX 使用
+条目声明的地址；独立镜像写入、dump 和 erase 也保留输入地址。不再加减 XIP 基址，
+也不再强制把 BL/CP 条目的地址置零。调用者或固件包必须提供代理能理解的地址；
+这一策略不代表所有代理都采用相同的“存储相对地址”或“绝对地址”语义。
+镜像类型和存储选择仍保留已有规则。erase/dump 没有已实现的 AP/CP 存储选择参数，
+真实硬件的地址解释和容量仍待验证。
 
-仅需要烧录核心时可设置 `default-features = false`，这样不会引入命令行适配层
-和 UniLog 解码器。联调阶段可以使用本地 Cargo patch，但发布后的下游项目不应
-依赖同级 `../ectool` 目录。下游格式若还有额外元数据或兼容性规则，必须在
-打开下载端口并启动通用会话前完成解析和验证。
+`--wait` 只按每 100 ms 轮询系统端口枚举。USB 转 UART 适配器已枚举时，即使模组
+断电也会立即返回；它不控制 BootROM 同步或整个操作的总时长。USB 转 UART 的外部流程
+应为：让设备进入下载模式、等待配置的延时、再启动下载。端口发现不负责启动就绪策略。
 
-## 烧录 `.binpkg`
-
-如果模组正在正常运行，请传入它的 AT 端口。工具会发送准确的 `AT+ECRST=delay,99`
-命令，等待 `17D1:0001` 下载端口出现，加载指定的 USB AgentBoot，然后烧录固件包：
-
-```sh
-ectool flash firmware.binpkg \
-  --agentboot /path/to/agentboot_usb.bin \
-  --at-port /dev/cu.module-at
-```
-
-如果设备已经处于下载模式，则省略 `--at-port`：
+## 检查与烧录固件包
 
 ```sh
-ectool flash firmware.binpkg \
+ectool inspect firmware.hbinpkg
+```
+
+检查结果包含所有条目及其稳定的零起始索引、准确名称、类别、可烧录状态、存储、
+包内地址、解析目标、数据大小和声明分配量。总容量明确显示 UNKNOWN；解析目标
+描述当前软件规则，不保证硬件映射正确。
+
+```sh
+# 默认按包内顺序烧录所有受支持的 BL/AP/CP/PKGFLX 固件
+ectool flash firmware.hbinpkg --agentboot /path/to/agentboot_usb.bin
+
+# 按准确且区分大小写的名称选择；可重复选项或使用逗号列表
+ectool flash firmware.hbinpkg --entry ap_application,ap_updater \
+  --agentboot /path/to/agentboot_usb.bin
+
+# 重名条目用检查结果中的索引消歧；名称和索引可以取并集
+ectool flash firmware.hbinpkg --entry-index 3,4 \
+  --agentboot /path/to/agentboot_usb.bin
+
+# 类别模式与名称/索引模式互斥
+ectool flash firmware.hbinpkg --class bl,ap,cp \
+  --agentboot /path/to/agentboot_usb.bin
+
+# 交互复选框：默认勾选所有受支持的固件，审核计划后确认
+ectool flash firmware.hbinpkg --interactive \
   --agentboot /path/to/agentboot_usb.bin
 ```
 
-当连接了多个 `17D1:0001` 设备时，需要显式指定下载端口：
+PKGFLX 是通用 EigenComm FlexFile 类别。嵌入的 JSON/INI 和已知配置条目属于
+元数据，不能选择烧录。不受支持的可加载条目会被明确报告；默认选择将因此失败，
+可以显式选择受支持条目来排除它们。选择结果保持包内顺序，完整计划会在访问设备
+前检查数据大小、声明分配量、目标溢出和写入范围重叠，但这不能验证真实容量。
+
+`--interactive` 不能与名称、索引或类别过滤组合，需要输入、输出和显示都连接
+终端。元数据不进入复选框列表；拒绝确认、取消或全部取消勾选，都会在打开端口前
+停止。非交互烧录显示计划后直接执行。
+
+现有 `flash --at-port PORT` 仅发送下载模式命令 `AT+ECRST=delay,99`，
+没有通用的 `ectool at` 命令。连接多个下载设备时用 `--port` 指定。
+UART 必须指定端口和匹配的 UART AgentBoot：
 
 ```sh
-ectool flash firmware.binpkg \
-  --port /dev/cu.download \
-  --agentboot /path/to/agentboot_usb.bin
-```
-
-## 诊断操作
-
-擦除和读取操作同样需要外部 AgentBoot：
-
-```sh
-ectool erase \
-  --address 0x00800000 \
-  --size 0x00100000 \
-  --agentboot /path/to/agentboot_usb.bin
-
-ectool read \
-  --address 0x00800000 \
-  --size 0x1000 \
-  --output dump.bin \
-  --agentboot /path/to/agentboot_usb.bin
+ectool flash firmware.binpkg --port /dev/cu.usbserial \
+  --agentboot /path/to/agentboot_uart.bin
 ```
 
 未指定 `--transport` 时，`17D1:0001` 端口使用 USB，其他端口使用 UART，并在日志中
@@ -91,54 +94,72 @@ ectool read \
 VID/PID，请指定 `--transport usb`。在 `17D1:0001` 端口上选择 `uart` 只会给出警告，
 但如果固件包启用了 dribble download，USB AgentBoot 可能写入错误数据。
 
-UART 下载必须同时指定串口和与之匹配的 UART AgentBoot：
+AgentBoot 波特率依次采用 `--agent-baud`、包内匹配传输方式的
+`_usb.baseini`/`_uart.baseini` 中的 `agbaud`、默认 `921600`。
+可选控制项缺失时保留 `pullup_qspi=1` 并禁用 dribble download。
+不会读取外部板级配置。运行时设备选择和端口准备由调用者负责。
+
+UART 外层数据块长度遵循镜像头中编码的 dribble 位。禁用 dribble 时，
+未对齐地址仍使用完整的 64 KiB 块；启用 dribble 时，不小于 64 KiB 的镜像
+首块在下一个边界处结束。更小的镜像使用单个块。镜像写入失败可能使 flash
+处于已擦除或部分写入状态，即使内层传输已被确认；镜像写入错误不会自动复位设备。
+
+## 底层操作
+
+独立镜像写入和擦除必须显式传入 `--unsafe`。这不表示允许覆盖主机上的输出文件。
+底层操作会显示风险警告。以下地址仅演示语法，实际使用前必须验证对应代理和芯片
+的映射。
 
 ```sh
-ectool flash firmware.binpkg \
-  --port /dev/cu.usbserial \
-  --agentboot /path/to/agentboot_uart.bin
+ectool flash-image image.bin --unsafe --image-type flex-file \
+  --storage ap-flash --address 0x258000 \
+  --agentboot /path/to/agentboot_usb.bin
+
+ectool erase --unsafe --address 0x00800000 --size 0x1000 \
+  --agentboot /path/to/agentboot_usb.bin
+
+ectool dump --address 0x00800000 --size 0x1000 --output dump.bin \
+  --agentboot /path/to/agentboot_usb.bin
 ```
 
-当固件包包含与传输方式对应的 `_usb.baseini` 或 `_uart.baseini` 条目时，
-`ectool` 只使用与所选传输方式匹配的条目。AgentBoot 波特率按以下
-优先级确定：`--agent-baud`、包内 `agbaud`、固定默认值 `921600`。
-如果可选控制项缺失，则保留现有的 AgentBoot `pullup_qspi=1` 行为，并禁用
-dribble download。工具不会读取外部 `.baseini` 或板级配置文件。
+镜像类型为 `bootloader`、`ap`、`cp`、`flex-file`。独立镜像的 `ap-flash`/
+`cp-flash` 存储选择保留已有线上标识符和 CP 存储标记行为。dump 仍使用原有
+内存读取操作，不代表新增了已验证的 Flash 相对地址读取；已有输出文件会被拒绝。
+erase/dump 不提供未实现的存储选择器。没有 `unsafe` 子命令空间、`--yes` 或
+`--dry-run` 参数。
 
-协议操作成功仅表示所选传输流程已完成，并不能单独证明
-AgentBoot、固件包、芯片版本、模组和板级硬件彼此兼容。
+烧录成功后会显式复位设备。AgentBoot 启动后，诊断操作失败会尝试恢复复位并保留
+原始错误。没有独立的复位命令。
 
 ## UniLog
 
-实时采集 UniLog 时必须显式指定端口：
+UniLog 保持单一命令。渲染后的记录输出到 stdout，`--out-file` 将二进制流保存到
+新文件，只有显式 `--append` 才会追加。
 
 ```sh
-ectool unilog \
-  --port /dev/cu.module-unilog \
-  --comdb /path/to/comdb.txt
+ectool unilog --port /dev/cu.module-unilog --comdb /path/to/comdb.txt \
+  --out-file capture.bin
+
+ectool unilog --decode capture.bin --comdb /path/to/comdb.txt
 ```
 
-实时解码采集默认会探测设备的 COMDB 版本；版本无法获取或不匹配时会发出警告并继续。
-使用 `--comdb-version-check strict` 可在这种情况下停止，使用
-`--comdb-version-check off` 可跳过探测。
+实时采集必须显式指定串口 `--port`；离线 `--decode FILE` 与实时端口、波特率、二进制输出、
+追加和实时版本检查选项互斥。不解码时用 `--raw` 替代 `--comdb`。
+实时解码使用 `--comdb-version-check default|strict|off` 策略：默认探测，
+版本不可用或不匹配时警告并继续；strict 停止，off 跳过探测。
+实时默认波特率为 `3000000`，物理 UART 必须匹配固件；USB CDC 忽略主机侧线速，
+需要时可以用 `--baud` 覆盖。
 
-实时采集默认使用 3000000 波特率。USB CDC 会忽略主机侧的这个设置，但使用物理
-UART 或 USB 转 UART 适配器时，波特率必须与固件配置一致。需要时可显式覆盖：
+## 包验证与 Rust 库
 
-```sh
-ectool unilog \
-  --port /dev/cu.usbserial \
-  --baud 6000000 \
-  --comdb /path/to/comdb.txt
-```
+解析器识别受支持的 fcelf `111`/`bpkg` SHA256 头，包括 52 字节基础布局及已知
+`pkgmode=1` 属性。它验证计数、记录偏移、边界、字符串和每个载荷的哈希，包括
+未选择的元数据以及不保留数据的解析。未知头、扩展和所有尾部残留/填充都会被拒绝，
+不再将未知格式默认为旧格式。这可能拒绝尚未验证的包变体。哈希用于检查数据损坏，
+不提供固件来源认证或芯片兼容性保证。
 
-已采集的数据可以在不连接串口的情况下回放：
-
-```sh
-ectool unilog --file capture.bin --comdb /path/to/comdb.txt
-```
-
-使用 `--raw` 代替 `--comdb` 可以直接输出未解码的记录。
-
-工具不提供独立的复位命令。固件包成功烧录后会按协议执行正常的最终复位。AgentBoot
-启动后，诊断擦除或读取即使失败也会尝试执行最终复位，同时保留并报告原始操作错误。
+crate 根 API 保留由调用者选定的串口，以及 DLBOOT/AgentBoot 同步、传输、
+内存读取、擦除和显式/恢复复位。`FlashSession::start` 及其同步行为未修改。
+仅需烧录核心时设置 `default-features = false`。包 API 新增类别判断和准确名称/
+索引选择，`PackageSelection` 新增 `pkgflx` 字段。设备特定的运行时描述符、
+端口适配器和产品配置属于上层调用者，不包含在通用串口烧录和日志核心中。
