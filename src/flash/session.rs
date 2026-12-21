@@ -1081,6 +1081,62 @@ mod tests {
     }
 
     #[test]
+    fn standalone_image_kinds_and_storage_preserve_wire_fields_and_address() {
+        use crate::flash::burn::{FlashStorage, ImageKind};
+        use crate::flash::consts::{CIMG_IDENTIFIER, FLEX_IDENTIFIER, LPC_COMMAND_ID};
+        for (kind, identifier) in [
+            (ImageKind::Bootloader, AGBT_IDENTIFIER),
+            (ImageKind::Ap, AIMG_IDENTIFIER),
+            (ImageKind::Cp, CIMG_IDENTIFIER),
+            (ImageKind::FlexFile, FLEX_IDENTIFIER),
+        ] {
+            for storage in [FlashStorage::ApFlash, FlashStorage::CpFlash] {
+                let (mut session, state) =
+                    start_mock(PortType::Usb, [IMGH_IDENTIFIER, identifier], true, []);
+                session
+                    .flash_image(
+                        ImageTarget {
+                            image_type: kind,
+                            storage,
+                            address: 0x123456,
+                            tag: "raw",
+                        },
+                        &[1, 2, 3, 4],
+                        None,
+                    )
+                    .unwrap();
+                let state = state.lock().unwrap();
+                let (_, _, burn) = state
+                    .requests
+                    .iter()
+                    .find(|(command, order, _)| {
+                        *command == LPC_BURN_ONE && *order == LPC_COMMAND_ID
+                    })
+                    .unwrap();
+                let mut expected = identifier.to_le_bytes().to_vec();
+                if storage == FlashStorage::CpFlash {
+                    expected.extend_from_slice(&[0x01, 0xe1]);
+                }
+                assert_eq!(burn, &expected);
+                let headers: Vec<u8> = state
+                    .requests
+                    .iter()
+                    .filter(|(command, order, _)| {
+                        *command == CMD_DOWNLOAD_DATA && *order != LPC_COMMAND_ID
+                    })
+                    .flat_map(|(_, _, payload)| payload.iter().copied())
+                    .collect();
+                // AgentBoot's header precedes this image header; find the latter
+                // by its body identifier and unchanged address at offsets 64/68.
+                assert!(headers
+                    .windows(72)
+                    .any(|header| header[64..68] == identifier.to_le_bytes()
+                        && header[68..72] == 0x123456u32.to_le_bytes()));
+            }
+        }
+    }
+
+    #[test]
     fn uart_and_usb_blocks_follow_the_encoded_dribble_mode() {
         use crate::flash::burn::{FlashStorage, ImageKind};
         use crate::flash::consts::FLEX_IDENTIFIER;
@@ -1319,6 +1375,37 @@ mod tests {
             2
         );
         assert!(state.handshakes.contains(&LPC_HANDSHAKE));
+    }
+
+    #[test]
+    fn erase_and_read_wire_addresses_are_unchanged_across_the_old_bias_threshold() {
+        use crate::flash::consts::LPC_COMMAND_ID;
+        for address in [0, 0x1234, 0x7fffff, 0x800000, 0xa58000, u32::MAX - 0x400] {
+            let (mut session, state) = start_mock(PortType::Usb, [], true, []);
+            session.erase(address, 0x401).unwrap();
+            session.read(address, 1).unwrap();
+            let state = state.lock().unwrap();
+            let erases: Vec<_> = state
+                .requests
+                .iter()
+                .filter(|(command, order, _)| {
+                    *command == LPC_FLASH_ERASE && *order == LPC_COMMAND_ID
+                })
+                .map(|(_, _, payload)| {
+                    (
+                        u32::from_le_bytes(payload[4..8].try_into().unwrap()),
+                        u32::from_le_bytes(payload[..4].try_into().unwrap()),
+                    )
+                })
+                .collect();
+            assert_eq!(erases, [(address, 0x400), (address + 0x400, 1)]);
+            let (_, _, read) = state
+                .requests
+                .iter()
+                .find(|(command, order, _)| *command == LPC_READ_MEM && *order == LPC_COMMAND_ID)
+                .unwrap();
+            assert_eq!(u32::from_le_bytes(read[4..8].try_into().unwrap()), address);
+        }
     }
 
     #[test]

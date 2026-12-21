@@ -173,3 +173,29 @@ fn all_payloads_are_checked_even_when_corrupt_metadata_is_unselected() {
     assert!(stderr(&output).contains("payload hash mismatch"));
     assert!(!stderr(&output).contains("Failed to read agentboot"));
 }
+
+#[test]
+fn interactive_refuses_piped_io_and_dump_never_overwrites_host_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("firmware");
+    let agent = temp.path().join("missing-agent");
+    package(&path, vec![entry("app", "AP", 0x880000)]);
+    let output = flash(&path, &agent, &["--interactive"]);
+    assert!(stderr(&output).contains("requires a terminal"));
+    assert!(!stderr(&output).contains("Failed to read agentboot"));
+    let dump = temp.path().join("existing.bin");
+    fs::write(&dump, b"keep").unwrap();
+    let output = run(&[
+        "dump",
+        "--address",
+        "0",
+        "--size",
+        "4",
+        "--output",
+        dump.to_str().unwrap(),
+        "--agentboot",
+        agent.to_str().unwrap(),
+    ]);
+    assert!(stderr(&output).contains("already exists"));
+    assert_eq!(fs::read(&dump).unwrap(), b"keep");
+}

@@ -1,6 +1,8 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+pub const RAW_ADDRESS_WARNING: &str = "WARNING: Raw address interpretation and AP/CP erase/dump storage selection are not verified across agents/chips. Flash capacity is UNKNOWN: ectool does not discover it from AgentBoot, and entry allocations are not total capacity. An arbitrary AgentBoot cannot be assumed to report mappings or capacity automatically. Do not infer capacity from filenames, USB IDs, or address thresholds, or assume an agent rejects out-of-range access. Wrong storage/address interpretation can access an unintended region; an agent success response does not prove the intended destination. See docs/address-storage-todo.md. Addresses are passed unchanged; ectool applies no host-side address conversion.";
+
 #[derive(Parser)]
 #[command(
     name = "ectool",
@@ -27,6 +29,37 @@ pub enum FirmwareClass {
     Ap,
     Cp,
     Pkgflx,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ImageType {
+    Bootloader,
+    Ap,
+    Cp,
+    FlexFile,
+}
+impl From<ImageType> for ectool::ImageKind {
+    fn from(value: ImageType) -> Self {
+        match value {
+            ImageType::Bootloader => Self::Bootloader,
+            ImageType::Ap => Self::Ap,
+            ImageType::Cp => Self::Cp,
+            ImageType::FlexFile => Self::FlexFile,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Storage {
+    ApFlash,
+    CpFlash,
+}
+impl From<Storage> for ectool::FlashStorage {
+    fn from(value: Storage) -> Self {
+        match value {
+            Storage::ApFlash => Self::ApFlash,
+            Storage::CpFlash => Self::CpFlash,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -83,27 +116,46 @@ pub enum Commands {
         #[arg(long, default_value_t = 115200)]
         at_baud: u32,
     },
-
-    /// Erase a raw AP-flash range
-    Erase {
+    /// Write a standalone image using explicit protocol image type and storage
+    #[command(after_long_help = RAW_ADDRESS_WARNING)]
+    FlashImage {
+        file: PathBuf,
+        /// Acknowledge raw-write risks (required)
+        #[arg(long = "unsafe", required = true)]
+        unsafe_ack: bool,
+        #[arg(long, value_enum)]
+        image_type: ImageType,
+        #[arg(long, value_enum)]
+        storage: Storage,
+        /// Address passed unchanged to the image header; cross-agent mapping unverified
         #[arg(long)]
         address: String,
-
-        #[arg(long)]
-        size: String,
-
         #[command(flatten)]
         download: DownloadArgs,
     },
-
-    /// Read a raw memory range through agentboot
-    Read {
+    /// Erase a raw range with the address passed unchanged
+    #[command(after_long_help = RAW_ADDRESS_WARNING)]
+    Erase {
+        /// Acknowledge raw-erase risks (required)
+        #[arg(long = "unsafe", required = true)]
+        unsafe_ack: bool,
+        /// Sent unchanged to the erase agent; no host-side address conversion
         #[arg(long)]
         address: String,
-
         #[arg(long)]
         size: String,
-
+        #[command(flatten)]
+        download: DownloadArgs,
+    },
+    /// Dump through the existing memory-read backend; no flash-storage selector
+    #[command(after_long_help = RAW_ADDRESS_WARNING)]
+    Dump {
+        /// Sent unchanged to LPC_READ_MEM; flash mapping remains unverified
+        #[arg(long)]
+        address: String,
+        #[arg(long)]
+        size: String,
+        /// New output file; an existing file is never overwritten
         #[arg(short, long)]
         output: PathBuf,
 
@@ -178,14 +230,19 @@ mod tests {
     use ectool::unilog::ComdbVersionCheck;
 
     #[test]
-    fn public_cli_is_package_only() {
+    fn public_cli_exposes_package_and_raw_commands_without_general_at() {
         let command = Cli::command();
         let names = command
             .get_subcommands()
             .map(|subcommand| subcommand.get_name())
             .collect::<Vec<_>>();
         assert!(names.contains(&"flash"));
-        assert!(!names.contains(&"flash-image"));
+        for name in ["inspect", "flash-image", "dump", "erase", "unilog"] {
+            assert!(names.contains(&name));
+        }
+        for name in ["read", "at", "unsafe"] {
+            assert!(!names.contains(&name));
+        }
         assert!(!names.contains(&"unpack"));
     }
 
@@ -254,6 +311,45 @@ mod tests {
         } else {
             panic!("expected flash");
         }
+    }
+
+    #[test]
+    fn raw_mutations_require_unsafe_and_dump_has_no_fake_storage_selector() {
+        for extra in [
+            vec!["erase", "--address", "0", "--size", "16"],
+            vec![
+                "flash-image",
+                "image",
+                "--address",
+                "0",
+                "--image-type",
+                "flex-file",
+                "--storage",
+                "ap-flash",
+            ],
+        ] {
+            let mut args = vec!["ectool"];
+            args.extend(extra);
+            args.extend(["--agentboot", "agent"]);
+            assert!(Cli::try_parse_from(args.clone()).is_err());
+            args.push("--unsafe");
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
+        assert!(Cli::try_parse_from([
+            "ectool",
+            "dump",
+            "--address",
+            "0",
+            "--size",
+            "16",
+            "--output",
+            "dump.bin",
+            "--agentboot",
+            "agent",
+            "--storage",
+            "cp-flash"
+        ])
+        .is_err());
     }
 
     #[test]

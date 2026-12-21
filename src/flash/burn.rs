@@ -62,7 +62,7 @@ pub struct ImageTarget<'a> {
     pub image_type: ImageKind,
     /// Physical flash selected for the LPC burn request.
     pub storage: FlashStorage,
-    /// Raw, non-XIP target address.
+    /// Address passed unchanged into the image header; no host-side XIP conversion.
     pub address: u32,
     /// Human-readable context used in progress events and errors.
     pub tag: &'a str,
@@ -253,15 +253,11 @@ fn outer_block_len(remaining: usize, current_addr: u32, dribble: bool, first_blo
     remaining.min(MAX_DATA_BLOCK_SIZE)
 }
 
-/// Erase an AP flash range through the LPC agent.
+/// Erase a range through the LPC agent with its address passed unchanged.
 ///
-/// The public erase address is the raw non-XIP flash address used by
-/// FlashToolCLI's `flasherase` command. The LPC command itself expects the AP
-/// flash/XIP address, so raw addresses below 0x800000 are biased before being
-/// sent. This implementation deliberately retains its existing 1 KiB request
-/// size until 64 KiB vendor-size requests are verified on both transports.
-/// Taking `min(remaining, 1 KiB)` guarantees the final request never extends
-/// outside the user-requested range.
+/// No host-side address translation is applied. Agent address interpretation,
+/// storage selection, and physical capacity remain unverified. The existing
+/// 1 KiB request size is retained; the final chunk never exceeds the range.
 pub fn erase_flash_range(
     port: &mut (impl FlashTransport + ?Sized),
     addr: u32,
@@ -271,7 +267,7 @@ pub fn erase_flash_range(
     erase_flash_range_with_progress(port, addr, size, tag, None)
 }
 
-/// Erase an AP flash range and report completed bytes through a caller-owned
+/// Erase a range without address conversion and report bytes through a caller-owned
 /// callback.
 ///
 /// The callback is optional and no terminal output is produced by this
@@ -287,24 +283,12 @@ pub fn erase_flash_range_with_progress(
         bail!("erase size must be greater than zero for {}", tag);
     }
 
-    let mut lpc_addr = if addr < 0x800000 {
-        addr.checked_add(0x800000)
-            .context("erase address overflow while applying AP-flash XIP bias")?
-    } else {
-        addr
-    };
-    lpc_addr
-        .checked_add(size - 1)
+    let mut lpc_addr = addr;
+    addr.checked_add(size - 1)
         .context("erase range overflows 32-bit address space")?;
     let mut remain = size;
 
-    log::info!(
-        "erase {} raw=0x{:X} lpc=0x{:X} size=0x{:X}",
-        tag,
-        addr,
-        lpc_addr,
-        size
-    );
+    log::info!("erase {} address=0x{:X} size=0x{:X}", tag, addr, size);
 
     burn_sync(port, SyncType::Lpc, 2)?;
 

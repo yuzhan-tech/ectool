@@ -2,17 +2,19 @@ mod cli;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use cli::{Cli, Commands, DownloadArgs, FirmwareClass, SelectionArgs, Transport};
+use cli::{
+    Cli, Commands, DownloadArgs, FirmwareClass, SelectionArgs, Transport, RAW_ADDRESS_WARNING,
+};
 use dialoguer::{theme::ColorfulTheme, Confirm, MultiSelect};
 use ectool::{
     binpkg_entry_target, entry_class, find_download_port_now, open_port, parse_binpkg,
     plan_selected_binpkg_images, resolve_transfer_config, wait_for_download_port, AgentBootConfig,
     BinpkgResult, DownloadPort, EntryClass, EntrySelection, FlashSession, FlashStorage,
-    PackageSelection, PlannedImage, PortType, TransferOverrides,
+    ImageTarget, PackageSelection, PlannedImage, PortType, TransferOverrides,
 };
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -392,9 +394,60 @@ fn flash_package(
     Ok(())
 }
 
+fn validate_range(address: u32, size: u32) -> Result<()> {
+    if size == 0 {
+        bail!("size must be greater than zero");
+    }
+    address
+        .checked_add(size - 1)
+        .context("address range overflows 32-bit space")?;
+    Ok(())
+}
+
+fn flash_image(
+    file: &Path,
+    address: &str,
+    image_type: ectool::ImageKind,
+    storage: FlashStorage,
+    args: &DownloadArgs,
+) -> Result<()> {
+    let address = parse_u32(address, "address")?;
+    let data = fs::read(file).with_context(|| format!("Failed to read {}", file.display()))?;
+    let size = u32::try_from(data.len()).context("image is too large")?;
+    validate_range(address, size)?;
+    eprintln!("{RAW_ADDRESS_WARNING}");
+    let label = file.display().to_string();
+    eprintln!(
+        "Raw write: {label}, {image_type:?}, {}, address 0x{address:08X} (unchanged), {size} bytes",
+        storage_name(storage)
+    );
+    let mut session = start_session(args, None, None)?;
+    let progress = progress_bar(size as u64, &label);
+    let mut update = |completed, _total| progress.set_position(completed);
+    if let Err(error) = session.flash_image(
+        ImageTarget {
+            image_type,
+            storage,
+            address,
+            tag: &label,
+        },
+        &data,
+        Some(&mut update),
+    ) {
+        progress.abandon_with_message("image FAILED");
+        return Err(error);
+    }
+    progress.finish_with_message("image done");
+    session
+        .finish_reset()
+        .context("Image was written, but the final device reset failed")
+}
+
 fn erase(address: &str, size: &str, args: &DownloadArgs) -> Result<()> {
     let address = parse_u32(address, "address")?;
     let size = parse_u32(size, "size")?;
+    validate_range(address, size)?;
+    eprintln!("{RAW_ADDRESS_WARNING}");
     let mut session = start_session(args, None, None)?;
     let progress = progress_bar(size as u64, "erase range");
     let mut update = |completed, _total| progress.set_position(completed);
@@ -408,14 +461,37 @@ fn erase(address: &str, size: &str, args: &DownloadArgs) -> Result<()> {
         .context("Erase completed, but the final device reset failed")
 }
 
-fn read(address: &str, size: &str, output: &Path, args: &DownloadArgs) -> Result<()> {
+fn dump(address: &str, size: &str, output: &Path, args: &DownloadArgs) -> Result<()> {
     let address = parse_u32(address, "address")?;
     let size = parse_u32(size, "size")?;
+    validate_range(address, size)?;
+    if output
+        .try_exists()
+        .with_context(|| format!("Failed to check {}", output.display()))?
+    {
+        bail!(
+            "Output {} already exists; choose a new file",
+            output.display()
+        );
+    }
+    eprintln!("{RAW_ADDRESS_WARNING}");
     let mut session = start_session(args, None, None)?;
     let data = session.read(address, size)?;
-    if let Err(write_error) =
-        fs::write(output, data).with_context(|| format!("Failed to write {}", output.display()))
-    {
+    let write_result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output)
+            .with_context(|| {
+                format!(
+                    "Failed to create {} (existing files are not overwritten)",
+                    output.display()
+                )
+            })?;
+        file.write_all(&data)
+            .with_context(|| format!("Failed to write {}", output.display()))
+    })();
+    if let Err(write_error) = write_result {
         return match session.finish_reset() {
             Ok(()) => Err(write_error).context("Read succeeded, but writing the output failed"),
             Err(reset_error) => Err(write_error).context(format!(
@@ -456,17 +532,32 @@ fn main() -> Result<()> {
             at_port.as_deref().map(|port| (port, at_baud)),
             &selection,
         ),
+        Commands::FlashImage {
+            file,
+            address,
+            image_type,
+            storage,
+            download,
+            unsafe_ack: _,
+        } => flash_image(
+            &file,
+            &address,
+            image_type.into(),
+            storage.into(),
+            &download,
+        ),
         Commands::Erase {
+            unsafe_ack: _,
             address,
             size,
             download,
         } => erase(&address, &size, &download),
-        Commands::Read {
+        Commands::Dump {
             address,
             size,
             output,
             download,
-        } => read(&address, &size, &output, &download),
+        } => dump(&address, &size, &output, &download),
         Commands::Unilog {
             port,
             baud,
@@ -546,5 +637,11 @@ mod tests {
                 indices: vec![3]
             }
         );
+    }
+    #[test]
+    fn raw_ranges_reject_zero_and_overflow_before_device_io() {
+        assert!(validate_range(0, 0).is_err());
+        assert!(validate_range(u32::MAX, 2).is_err());
+        assert!(validate_range(u32::MAX, 1).is_ok());
     }
 }
