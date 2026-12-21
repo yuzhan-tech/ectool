@@ -1,62 +1,93 @@
-//! Deterministic planning of generic BL/AP/CP images from an EigenComm
-//! `.binpkg`.
-
-use anyhow::{bail, Context, Result};
-
-use crate::flash::burn::{FlashStorage, ImageKind, ImageTarget};
+//! Package classification, explicit selection, and validated transfer plans.
 
 use super::binpkg::{BinpkgEntry, BinpkgResult};
+use crate::flash::burn::{FlashStorage, ImageKind, ImageTarget};
+use anyhow::{bail, Context, Result};
+use std::collections::BTreeSet;
 
-const AP_XIP_BASE: u32 = 0x0080_0000;
-
-/// Typed selection of the generic image classes understood by `ectool`.
-///
-/// Package-specific entries such as LuatOS scripts are deliberately outside
-/// this selection and are ignored by the planner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PackageSelection {
-    /// Include package entries whose image type is `BL`.
-    pub bootloader: bool,
-    /// Include package entries whose image type is `AP`.
-    pub ap: bool,
-    /// Include package entries whose image type is `CP`.
-    pub cp: bool,
+pub enum EntryClass {
+    Bootloader,
+    Ap,
+    Cp,
+    Pkgflx,
+    Metadata,
+    Unsupported,
 }
 
+/// Classify metadata separately from supported and unsupported firmware.
+pub fn entry_class(entry: &BinpkgEntry) -> EntryClass {
+    let kind = entry.image_type.trim().to_ascii_uppercase();
+    let name = entry.name.to_ascii_lowercase();
+    match kind.as_str() {
+        "BL" => EntryClass::Bootloader,
+        "AP" => EntryClass::Ap,
+        "CP" => EntryClass::Cp,
+        "PKGFLX" => EntryClass::Pkgflx,
+        "CFG" | "XPKGDCMN" | "XPKGDPRM" => EntryClass::Metadata,
+        _ if [".json", ".ini", ".baseini"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix)) =>
+        {
+            EntryClass::Metadata
+        }
+        _ => EntryClass::Unsupported,
+    }
+}
+
+/// Supported firmware classes. `flash_size` is never a physical-capacity claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackageSelection {
+    pub bootloader: bool,
+    pub ap: bool,
+    pub cp: bool,
+    pub pkgflx: bool,
+}
 impl PackageSelection {
-    /// Select all generic package image classes.
     pub const fn all() -> Self {
         Self {
             bootloader: true,
             ap: true,
             cp: true,
+            pkgflx: true,
         }
     }
-
-    /// Return whether at least one image class is selected.
     pub const fn is_empty(self) -> bool {
-        !self.bootloader && !self.ap && !self.cp
+        !self.bootloader && !self.ap && !self.cp && !self.pkgflx
+    }
+    fn includes(self, class: EntryClass) -> bool {
+        match class {
+            EntryClass::Bootloader => self.bootloader,
+            EntryClass::Ap => self.ap,
+            EntryClass::Cp => self.cp,
+            EntryClass::Pkgflx => self.pkgflx,
+            _ => false,
+        }
     }
 }
-
 impl Default for PackageSelection {
     fn default() -> Self {
         Self::all()
     }
 }
 
-/// One package entry paired with the generic image-transfer target derived
-/// from its metadata.
-#[derive(Debug, Clone, Copy)]
-pub struct PlannedImage<'a> {
-    /// Original package entry, including retained image data.
-    pub entry: &'a BinpkgEntry,
-    /// Generic transfer target derived from package metadata.
-    pub target: ImageTarget<'a>,
+/// Names are exact and case-sensitive; indices are stable, zero-based package
+/// positions, including metadata. Names and indices form one union.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntrySelection {
+    All,
+    Classes(PackageSelection),
+    Entries {
+        names: Vec<String>,
+        indices: Vec<usize>,
+    },
 }
 
-fn ap_flash_offset(address: u32) -> u32 {
-    address.checked_sub(AP_XIP_BASE).unwrap_or(address)
+#[derive(Debug, Clone, Copy)]
+pub struct PlannedImage<'a> {
+    pub index: usize,
+    pub entry: &'a BinpkgEntry,
+    pub target: ImageTarget<'a>,
 }
 
 fn cp_uses_ap_flash(product_name: &str) -> bool {
@@ -64,64 +95,115 @@ fn cp_uses_ap_flash(product_name: &str) -> bool {
     product.contains("EC7") || product.contains("YCOM_7")
 }
 
-fn selected_target<'a>(
+/// Resolve protocol image kind and storage while retaining the entry's address
+/// verbatim for every firmware class. No XIP conversion or zero-address override
+/// is applied. Agent interpretation and storage behavior remain unverified; see
+/// docs/address-storage-todo.md. Metadata returns None; unsupported firmware errs.
+pub fn binpkg_entry_target<'a>(
+    package: &BinpkgResult,
     entry: &'a BinpkgEntry,
-    selection: PackageSelection,
-    ec7xx: bool,
-) -> Option<ImageTarget<'a>> {
-    match entry.image_type.trim().to_ascii_uppercase().as_str() {
-        "BL" if selection.bootloader => Some(ImageTarget {
-            image_type: ImageKind::Bootloader,
-            storage: FlashStorage::ApFlash,
-            address: 0,
-            tag: entry.image_type.as_str(),
-        }),
-        "AP" if selection.ap => Some(ImageTarget {
-            image_type: ImageKind::Ap,
-            storage: FlashStorage::ApFlash,
-            address: ap_flash_offset(entry.addr),
-            tag: entry.image_type.as_str(),
-        }),
-        "CP" if selection.cp && ec7xx => Some(ImageTarget {
-            image_type: ImageKind::Cp,
-            storage: FlashStorage::ApFlash,
-            address: ap_flash_offset(entry.addr),
-            tag: entry.image_type.as_str(),
-        }),
-        "CP" if selection.cp => Some(ImageTarget {
-            image_type: ImageKind::Cp,
-            storage: FlashStorage::CpFlash,
-            address: 0,
-            tag: entry.image_type.as_str(),
-        }),
-        _ => None,
-    }
+) -> Result<Option<ImageTarget<'a>>> {
+    let (image_type, storage) = match entry_class(entry) {
+        EntryClass::Metadata => return Ok(None),
+        EntryClass::Unsupported => bail!(
+            "unsupported loadable entry {} (class {})",
+            entry.name,
+            entry.image_type
+        ),
+        EntryClass::Bootloader => (ImageKind::Bootloader, FlashStorage::ApFlash),
+        EntryClass::Ap => (ImageKind::Ap, FlashStorage::ApFlash),
+        EntryClass::Pkgflx => (ImageKind::FlexFile, FlashStorage::ApFlash),
+        EntryClass::Cp if cp_uses_ap_flash(&package.product_name) => {
+            (ImageKind::Cp, FlashStorage::ApFlash)
+        }
+        EntryClass::Cp => (ImageKind::Cp, FlashStorage::CpFlash),
+    };
+    Ok(Some(ImageTarget {
+        image_type,
+        storage,
+        address: entry.addr,
+        tag: &entry.name,
+    }))
 }
 
-/// Plan the selected generic BL/AP/CP images in their original package order.
-///
-/// The package must have been parsed with entry data retained. Empty
-/// selections, absent selected images, empty images, metadata/data size
-/// mismatches, and overflowing target ranges are rejected before a caller
-/// opens or modifies a device.
+/// Plan selected supported classes in package order.
 pub fn plan_binpkg_images(
     package: &BinpkgResult,
     selection: PackageSelection,
 ) -> Result<Vec<PlannedImage<'_>>> {
-    if selection.is_empty() {
-        bail!("package image selection must include BL, AP, or CP");
+    plan_selected_binpkg_images(package, &EntrySelection::Classes(selection))
+}
+
+/// Resolve all selections and validate selected data, sizes, target overflows,
+/// and overlapping write ranges before device I/O. Default/all-class selection
+/// fails on unsupported loadable entries; explicit selections can exclude them.
+/// This validates the plan's internal consistency, not physical flash capacity.
+pub fn plan_selected_binpkg_images<'a>(
+    package: &'a BinpkgResult,
+    selection: &EntrySelection,
+) -> Result<Vec<PlannedImage<'a>>> {
+    let mut indices = BTreeSet::new();
+    match selection {
+        EntrySelection::All => {
+            for (index, entry) in package.entries.iter().enumerate() {
+                if binpkg_entry_target(package, entry).with_context(|| format!("entry index {index}; use explicit selection to exclude unsupported entries"))?.is_some() { indices.insert(index); }
+            }
+        }
+        EntrySelection::Classes(classes) => {
+            if classes.is_empty() {
+                bail!("package image selection must include BL, AP, CP, or PKGFLX");
+            }
+            for (index, entry) in package.entries.iter().enumerate() {
+                if *classes == PackageSelection::all()
+                    && entry_class(entry) == EntryClass::Unsupported
+                {
+                    bail!("unsupported loadable entry index {index}: {} ({}); select supported entries explicitly", entry.name, entry.image_type);
+                }
+                if classes.includes(entry_class(entry)) {
+                    indices.insert(index);
+                }
+            }
+        }
+        EntrySelection::Entries {
+            names,
+            indices: selected,
+        } => {
+            for name in names {
+                let matches: Vec<_> = package
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| entry.name == *name)
+                    .map(|(index, _)| index)
+                    .collect();
+                match matches.as_slice() {
+                    [] => bail!("no package entry named {name:?}"),
+                    [index] => {
+                        indices.insert(*index);
+                    }
+                    _ => bail!(
+                        "duplicate package name {name:?} at indices {matches:?}; use --entry-index"
+                    ),
+                }
+            }
+            indices.extend(selected);
+        }
     }
-
-    let ec7xx = cp_uses_ap_flash(&package.product_name);
-    let mut planned = Vec::new();
-
-    for entry in &package.entries {
-        let Some(target) = selected_target(entry, selection, ec7xx) else {
-            continue;
-        };
+    let mut planned: Vec<PlannedImage<'_>> = Vec::new();
+    for index in indices {
+        let entry = package
+            .entries
+            .get(index)
+            .with_context(|| format!("entry index {index} is out of range"))?;
+        let target = binpkg_entry_target(package, entry)?.with_context(|| {
+            format!(
+                "entry index {index} ({}) is metadata and cannot be flashed",
+                entry.name
+            )
+        })?;
         let data = entry.data.as_deref().with_context(|| {
             format!(
-                "selected package entry {} has no data; parse the package with data retained",
+                "selected package entry {} has no data; parse with data retained",
                 entry.name
             )
         })?;
@@ -136,9 +218,14 @@ pub fn plan_binpkg_images(
                 data.len()
             );
         }
-        let image_size = u32::try_from(data.len())
-            .with_context(|| format!("selected package entry {} is too large", entry.name))?;
-        target
+        if entry.flash_size != 0 && entry.image_size > entry.flash_size {
+            bail!(
+                "entry {} exceeds its declared allocation (not physical capacity)",
+                entry.name
+            );
+        }
+        let image_size = u32::try_from(data.len()).context("image is too large")?;
+        let end = target
             .address
             .checked_add(image_size - 1)
             .with_context(|| {
@@ -147,16 +234,28 @@ pub fn plan_binpkg_images(
                     entry.name
                 )
             })?;
-        planned.push(PlannedImage { entry, target });
+        for previous in &planned {
+            let previous_end = previous.target.address + previous.entry.image_size - 1;
+            if previous.target.storage == target.storage
+                && target.address <= previous_end
+                && previous.target.address <= end
+            {
+                bail!(
+                    "selected entries {} and {} have overlapping target ranges",
+                    previous.index,
+                    index
+                );
+            }
+        }
+        planned.push(PlannedImage {
+            index,
+            entry,
+            target,
+        });
     }
-
     if planned.is_empty() {
-        bail!(
-            "package contains no selected BL/AP/CP images for product {}",
-            package.product_name
-        );
+        bail!("package contains no selected flashable BL/AP/CP/PKGFLX entries");
     }
-
     Ok(planned)
 }
 
@@ -191,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn bootloader_always_targets_ap_flash_at_zero() {
+    fn bootloader_targets_ap_flash_at_the_declared_address() {
         let package = package("EC718P", vec![entry("BL", 0x00AB_CDEF, 1)]);
         let plan = plan_binpkg_images(
             &package,
@@ -199,33 +298,31 @@ mod tests {
                 bootloader: true,
                 ap: false,
                 cp: false,
+                pkgflx: false,
             },
         )
         .unwrap();
 
         assert_eq!(plan[0].target.image_type, ImageKind::Bootloader);
         assert_eq!(plan[0].target.storage, FlashStorage::ApFlash);
-        assert_eq!(plan[0].target.address, 0);
+        assert_eq!(plan[0].target.address, package.entries[0].addr);
     }
 
     #[test]
-    fn ap_accepts_xip_biased_and_raw_addresses() {
+    fn ap_preserves_high_and_low_addresses_without_conversion() {
         let package = package(
             "EC718P",
             vec![entry("AP", 0x0088_2000, 1), entry("AP", 0x0008_2000, 1)],
         );
-        let plan = plan_binpkg_images(
-            &package,
-            PackageSelection {
-                bootloader: false,
-                ap: true,
-                cp: false,
-            },
-        )
-        .unwrap();
-
-        assert_eq!(plan[0].target.address, 0x0008_2000);
-        assert_eq!(plan[1].target.address, 0x0008_2000);
+        for entry in &package.entries {
+            assert_eq!(
+                binpkg_entry_target(&package, entry)
+                    .unwrap()
+                    .unwrap()
+                    .address,
+                entry.addr
+            );
+        }
     }
 
     #[test]
@@ -237,16 +334,17 @@ mod tests {
                 bootloader: false,
                 ap: false,
                 cp: true,
+                pkgflx: false,
             },
         )
         .unwrap();
 
         assert_eq!(plan[0].target.storage, FlashStorage::ApFlash);
-        assert_eq!(plan[0].target.address, 0x0009_0000);
+        assert_eq!(plan[0].target.address, 0x0089_0000);
     }
 
     #[test]
-    fn non_ec7xx_cp_targets_cp_flash_at_zero() {
+    fn non_ec7xx_cp_keeps_the_declared_address_on_cp_flash() {
         let package = package(UNKNOWN_PRODUCT, vec![entry("CP", 0x0089_0000, 1)]);
         let plan = plan_binpkg_images(
             &package,
@@ -254,22 +352,23 @@ mod tests {
                 bootloader: false,
                 ap: false,
                 cp: true,
+                pkgflx: false,
             },
         )
         .unwrap();
 
         assert_eq!(plan[0].target.storage, FlashStorage::CpFlash);
-        assert_eq!(plan[0].target.address, 0);
+        assert_eq!(plan[0].target.address, package.entries[0].addr);
     }
 
     #[test]
-    fn planner_preserves_order_and_ignores_script_entries() {
+    fn planner_preserves_order_and_skips_only_known_metadata() {
         let package = package(
             "EC718P",
             vec![
-                entry("script", 0, 1),
+                entry("XPKGDCMN", 0, 1),
                 entry("CP", 0x0089_0000, 1),
-                entry("FlexFile", 0, 1),
+                entry("PKGFLX", 0x00a5_8000, 1),
                 entry("AP", 0x0088_0000, 1),
                 entry("BL", 0, 1),
             ],
@@ -280,17 +379,18 @@ mod tests {
             plan.iter()
                 .map(|image| image.entry.image_type.as_str())
                 .collect::<Vec<_>>(),
-            ["CP", "AP", "BL"]
+            ["CP", "PKGFLX", "AP", "BL"]
         );
     }
 
     #[test]
     fn empty_or_absent_selection_fails() {
-        let package = package("EC718P", vec![entry("script", 0, 1)]);
+        let package = package("EC718P", vec![entry("XPKGDCMN", 0, 1)]);
         let empty = PackageSelection {
             bootloader: false,
             ap: false,
             cp: false,
+            pkgflx: false,
         };
 
         assert!(plan_binpkg_images(&package, empty)
@@ -301,5 +401,127 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("no selected"));
+    }
+    #[test]
+    fn names_are_exact_duplicates_require_indices_and_unions_keep_package_order() {
+        let mut package = package(
+            "EC718P",
+            vec![
+                entry("AP", 0x880000, 2),
+                entry("PKGFLX", 0xa58000, 3),
+                entry("CP", 0x81e000, 2),
+            ],
+        );
+        package.entries[0].name = "app".into();
+        package.entries[1].name = "app".into();
+        let named = |name: &str| EntrySelection::Entries {
+            names: vec![name.into()],
+            indices: vec![],
+        };
+        assert!(plan_selected_binpkg_images(&package, &named("app"))
+            .unwrap_err()
+            .to_string()
+            .contains("--entry-index"));
+        assert!(plan_selected_binpkg_images(&package, &named("APP")).is_err());
+        let plan = plan_selected_binpkg_images(
+            &package,
+            &EntrySelection::Entries {
+                names: vec!["CP.bin".into()],
+                indices: vec![1, 0, 1],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            plan.iter().map(|image| image.index).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert_eq!(plan[1].target.image_type, ImageKind::FlexFile);
+        assert_eq!(plan[1].target.address, 0xa58000);
+    }
+
+    #[test]
+    fn metadata_and_unsupported_entries_cannot_be_explicitly_flashed() {
+        let package = package(
+            "EC718P",
+            vec![
+                entry("XPKGDCMN", 0, 1),
+                entry("unknown", 1, 1),
+                entry("AP", 0x880000, 2),
+            ],
+        );
+        assert!(plan_selected_binpkg_images(&package, &EntrySelection::All)
+            .unwrap_err()
+            .to_string()
+            .contains("entry index 1"));
+        for index in [0, 1, 99] {
+            assert!(plan_selected_binpkg_images(
+                &package,
+                &EntrySelection::Entries {
+                    names: vec![],
+                    indices: vec![index]
+                }
+            )
+            .is_err());
+        }
+        assert_eq!(
+            plan_selected_binpkg_images(
+                &package,
+                &EntrySelection::Entries {
+                    names: vec![],
+                    indices: vec![2]
+                }
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn rejects_missing_data_invalid_sizes_overflow_and_overlapping_writes() {
+        for mode in 0..5 {
+            let mut package = package("EC718P", vec![entry("AP", 0x880000, 2)]);
+            match mode {
+                0 => package.entries[0].data = None,
+                1 => package.entries[0].image_size = 3,
+                2 => package.entries[0].flash_size = 1,
+                3 => {
+                    package.entries[0].addr = u32::MAX;
+                    package.entries[0].image_type = "PKGFLX".into();
+                    package.entries[0].data = Some(vec![0; 2]);
+                    package.entries[0].image_size = 2;
+                    package.entries[0].flash_size = 2;
+                }
+                _ => package.entries.push(entry("PKGFLX", 0x880001, 2)),
+            }
+            assert!(
+                plan_selected_binpkg_images(&package, &EntrySelection::All).is_err(),
+                "mode {mode}"
+            );
+        }
+    }
+    #[test]
+    fn firmware_class_is_authoritative_over_a_misleading_filename() {
+        let mut entry = entry("AP", 0x880000, 1);
+        entry.name = "firmware.json".into();
+        assert_eq!(entry_class(&entry), EntryClass::Ap);
+        entry.image_type = "CFG".into();
+        assert_eq!(entry_class(&entry), EntryClass::Metadata);
+        entry.image_type = "VENDOR_CONFIG".into();
+        assert_eq!(entry_class(&entry), EntryClass::Metadata);
+        entry.name = "unknown.bin".into();
+        assert_eq!(entry_class(&entry), EntryClass::Unsupported);
+    }
+    #[test]
+    fn every_package_class_preserves_addresses_across_product_storage_rules() {
+        for product in ["EC718P", "YCOM_718PM", UNKNOWN_PRODUCT] {
+            for class in ["BL", "AP", "CP", "PKGFLX"] {
+                for address in [0, 0x1234, 0x7fffff, 0x800000, 0xa58000, u32::MAX] {
+                    let package = package(product, vec![entry(class, address, 1)]);
+                    let plan = plan_binpkg_images(&package, PackageSelection::all()).unwrap();
+                    assert_eq!(plan[0].target.address, address, "{product}/{class}");
+                }
+            }
+        }
     }
 }

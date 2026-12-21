@@ -8,6 +8,7 @@ pub const UNKNOWN_PRODUCT: &str = "unknown";
 pub struct BinpkgEntry {
     pub name: String,
     pub addr: u32,
+    /// Entry-declared allocation, never proof of total physical flash capacity.
     pub flash_size: u32,
     pub offset: u32,
     pub image_size: u32,
@@ -24,7 +25,7 @@ pub struct BinpkgEntry {
 #[derive(Debug)]
 pub struct BinpkgResult {
     pub product_name: String,
-    /// Raw header bytes before the first entry (preserved for serialization).
+    /// Raw header before the first entry (serializer refreshes its entry count).
     pub raw_header: Vec<u8>,
     /// Entries in order as they appear in the binpkg.
     pub entries: Vec<BinpkgEntry>,
@@ -113,118 +114,164 @@ fn parse_bool_control(key: &str, value: &str, line: usize) -> Result<bool> {
     }
 }
 
-/// Magic string at offset 0x38 identifying the new pkgmode binpkg format.
-const PKGMODE_MAGIC: &[u8] = b"pkgmode";
-
-/// Entry metadata size in the binpkg format.
-/// struct.unpack("64sIIII256s16sHHII") = 64+4+4+4+4+256+16+2+2+4+4 = 364
+// Supported fcelf extended-header layouts: the 52-byte base header with
+// zero or known 140-byte attributes, followed by interleaved metadata/payloads.
+const BASE_HEADER_SIZE: usize = 0x34;
+const ATTRIBUTE_SIZE: usize = 140;
 const ENTRY_META_SIZE: usize = 364;
 
-/// Parse a binpkg binary blob.
-///
-/// If `keep_data` is true, each entry's `data` field will contain the image bytes.
-pub fn parse_binpkg(fdata: &[u8], keep_data: bool) -> Result<BinpkgResult> {
-    let fsize = fdata.len();
-    if fsize < 0x34 {
-        bail!("binpkg data too small ({} bytes)", fsize);
+fn word(data: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
+}
+
+fn text_field<'a>(data: &'a [u8], label: &str) -> Result<&'a str> {
+    let end = data
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(data.len());
+    if data[end..].iter().any(|byte| *byte != 0) {
+        bail!("{label} has nonzero bytes after its terminator");
     }
+    let value =
+        std::str::from_utf8(&data[..end]).with_context(|| format!("{label} is not UTF-8"))?;
+    if value.chars().any(char::is_control) {
+        bail!("{label} contains control characters");
+    }
+    Ok(value)
+}
 
-    let foffset: usize;
-    let product_name: String;
-
-    // Detect format: pkgmode vs legacy
-    if fsize > 0x3F && &fdata[0x38..0x3F] == PKGMODE_MAGIC {
-        // New pkgmode format
-        foffset = 0x1D8;
-        if fsize < foffset {
-            bail!("truncated pkgmode header ({} bytes)", fsize);
+fn parse_header(data: &[u8]) -> Result<(usize, usize, String)> {
+    if data.len() < BASE_HEADER_SIZE {
+        bail!("truncated binpkg header");
+    }
+    if &data[..8] != b"111\0\0\0\0\0" || &data[8..12] != b"bpkg" {
+        bail!("unsupported binpkg header (expected fcelf 111/bpkg)");
+    }
+    if &data[20..28] != b"SHA256\0\0" {
+        bail!("unsupported binpkg payload hash algorithm");
+    }
+    if data[32..BASE_HEADER_SIZE].iter().any(|byte| *byte != 0) {
+        bail!("unsupported reserved binpkg header fields");
+    }
+    let attributes = u16::from_le_bytes(data[28..30].try_into().unwrap()) as usize;
+    let extension_size = u16::from_le_bytes(data[30..32].try_into().unwrap()) as usize;
+    if extension_size != attributes * ATTRIBUTE_SIZE {
+        bail!("invalid header attribute count/size");
+    }
+    let entries_start = BASE_HEADER_SIZE + extension_size;
+    if data.len() < entries_start {
+        bail!("truncated binpkg header attributes");
+    }
+    let mut product = UNKNOWN_PRODUCT.to_string();
+    let mut seen = std::collections::HashSet::new();
+    for attribute in data[BASE_HEADER_SIZE..entries_start].chunks(ATTRIBUTE_SIZE) {
+        let kind = word(attribute, 0);
+        let name = text_field(&attribute[4..68], "header attribute name")?;
+        if !seen.insert(kind) {
+            bail!("duplicate header attribute {name}");
         }
-        let raw = &fdata[0x190..std::cmp::min(0x1A0, fsize)];
-        product_name = raw
-            .split(|&b| b == 0)
-            .next()
-            .map(|s| String::from_utf8_lossy(s).to_string())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| UNKNOWN_PRODUCT.to_string());
-    } else {
-        // Legacy format: 52-byte header
-        foffset = 0x34;
-        product_name = UNKNOWN_PRODUCT.to_string();
+        match (kind, name) {
+            (1, "pkgmode") | (4, "banoldtool") => {
+                if word(attribute, 68) > 1 || attribute[72..].iter().any(|byte| *byte != 0) {
+                    bail!("unsupported {name} header attribute value");
+                }
+                if kind == 1 && word(attribute, 68) != 1 {
+                    bail!("unsupported pkgmode (expected 1)");
+                }
+            }
+            (2, "productname") => {
+                let value = text_field(&attribute[68..], "product name")?;
+                if !value.trim().is_empty() {
+                    product = value.to_string();
+                }
+            }
+            _ => bail!("unsupported header attribute {kind}/{name}"),
+        }
     }
+    if attributes != 0 && !seen.contains(&1) {
+        bail!("extended header is missing pkgmode");
+    }
+    let count = word(data, 16) as usize;
+    if count > (data.len() - entries_start) / ENTRY_META_SIZE {
+        bail!("declared entry count exceeds package bounds");
+    }
+    Ok((entries_start, count, product))
+}
 
-    let raw_header = fdata[..foffset].to_vec();
-    let mut entries = Vec::new();
-    let mut cursor = foffset;
-
-    while cursor + ENTRY_META_SIZE <= fsize {
-        let meta = &fdata[cursor..cursor + ENTRY_META_SIZE];
-
-        let name_raw = &meta[0..64];
-        let name = name_raw
-            .split(|&b| b == 0)
-            .next()
-            .map(|s| String::from_utf8_lossy(s).to_string())
-            .unwrap_or_default();
-
-        let addr = u32::from_le_bytes(meta[64..68].try_into().unwrap());
-        let flash_size = u32::from_le_bytes(meta[68..72].try_into().unwrap());
-        let offset = u32::from_le_bytes(meta[72..76].try_into().unwrap());
-        let img_size = u32::from_le_bytes(meta[76..80].try_into().unwrap());
-
-        let hash_raw = &meta[80..336];
-        let hash = hash_raw
-            .split(|&b| b == 0)
-            .next()
-            .map(|s| String::from_utf8_lossy(s).to_string().to_lowercase())
-            .unwrap_or_default();
-
-        let img_type_raw = &meta[336..352];
-        let image_type = img_type_raw
-            .split(|&b| b == 0)
-            .next()
-            .map(|s| String::from_utf8_lossy(s).to_string())
-            .unwrap_or_default();
-
+/// Parse and validate a supported fcelf package independently of its suffix.
+///
+/// Recognizes 111/bpkg SHA256 headers, including the 52-byte layout and known
+/// pkgmode=1 attributes. Checks declared counts, record offsets, bounds, UTF-8
+/// fields, and every payload hash even when `keep_data` is false. Unknown
+/// extensions and all trailing bytes/padding are rejected. Payload hashes
+/// detect corruption; they do not authenticate the package or establish chip
+/// compatibility, target mappings, or physical flash capacity.
+pub fn parse_binpkg(fdata: &[u8], keep_data: bool) -> Result<BinpkgResult> {
+    let (entries_start, count, product_name) = parse_header(fdata)?;
+    let raw_header = fdata[..entries_start].to_vec();
+    let mut entries = Vec::with_capacity(count);
+    let mut cursor = entries_start;
+    for index in 0..count {
+        let meta_end = cursor
+            .checked_add(ENTRY_META_SIZE)
+            .context("entry metadata offset overflow")?;
+        let meta = fdata
+            .get(cursor..meta_end)
+            .with_context(|| format!("truncated entry {index} metadata"))?;
+        let name = text_field(&meta[..64], "entry name")?.to_string();
+        if name.is_empty() {
+            bail!("entry {index} has an empty name");
+        }
+        let addr = word(meta, 64);
+        let flash_size = word(meta, 68);
+        let offset = word(meta, 72);
+        let image_size = word(meta, 76);
+        if offset as usize != cursor {
+            bail!("entry {index} ({name}) offset does not match its record position");
+        }
+        let hash = text_field(&meta[80..336], "payload hash")?.to_ascii_lowercase();
+        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("entry {index} ({name}) has an invalid SHA256 payload hash");
+        }
+        let image_type = text_field(&meta[336..352], "entry class")?.to_string();
+        if image_type.is_empty() {
+            bail!("entry {index} ({name}) has an empty class");
+        }
         let vt = u16::from_le_bytes(meta[352..354].try_into().unwrap());
         let vtsize = u16::from_le_bytes(meta[354..356].try_into().unwrap());
-        let rsvd = u32::from_le_bytes(meta[356..360].try_into().unwrap());
-        let pdata = u32::from_le_bytes(meta[360..364].try_into().unwrap());
-
-        cursor += ENTRY_META_SIZE;
-
-        let data_end = cursor
-            .checked_add(img_size as usize)
-            .ok_or_else(|| anyhow::anyhow!("entry {name} size overflows the package"))?;
-        if data_end > fsize {
-            bail!(
-                "entry {} extends past the end of the package (end {}, size {})",
-                name,
-                data_end,
-                fsize
-            );
+        let rsvd = word(meta, 356);
+        let pdata = word(meta, 360);
+        if vt != 0 || vtsize != 0 || rsvd != 0 || pdata != 0 {
+            bail!("entry {index} ({name}) has unsupported record extensions/reserved fields");
         }
-        let data = keep_data.then(|| fdata[cursor..data_end].to_vec());
-
-        log::debug!("{}", name);
-
+        let data_end = meta_end
+            .checked_add(image_size as usize)
+            .context("payload size overflow")?;
+        let payload = fdata.get(meta_end..data_end).with_context(|| {
+            format!("entry {index} ({name}) extends past the end of the package")
+        })?;
+        if hex::encode(Sha256::digest(payload)) != hash {
+            bail!("entry {index} ({name}) payload hash mismatch");
+        }
         entries.push(BinpkgEntry {
             name,
             addr,
             flash_size,
             offset,
-            image_size: img_size,
+            image_size,
             hash,
             image_type,
             vt,
             vtsize,
             rsvd,
             pdata,
-            data,
+            data: keep_data.then(|| payload.to_vec()),
         });
-
         cursor = data_end;
     }
-
+    if cursor != fdata.len() {
+        bail!("unexpected trailing bytes/padding after {count} entries");
+    }
     Ok(BinpkgResult {
         product_name,
         raw_header,
@@ -235,8 +282,12 @@ pub fn parse_binpkg(fdata: &[u8], keep_data: bool) -> Result<BinpkgResult> {
 /// Serialize a BinpkgResult back to binary format.
 pub fn serialize_binpkg(result: &BinpkgResult) -> Vec<u8> {
     let mut out = result.raw_header.clone();
+    if out.len() >= BASE_HEADER_SIZE {
+        out[16..20].copy_from_slice(&(result.entries.len() as u32).to_le_bytes());
+    }
 
     for entry in &result.entries {
+        let record_offset = out.len() as u32;
         // 64-byte name
         let mut name_buf = [0u8; 64];
         let name_bytes = entry.name.as_bytes();
@@ -246,7 +297,7 @@ pub fn serialize_binpkg(result: &BinpkgResult) -> Vec<u8> {
 
         out.extend_from_slice(&entry.addr.to_le_bytes());
         out.extend_from_slice(&entry.flash_size.to_le_bytes());
-        out.extend_from_slice(&entry.offset.to_le_bytes());
+        out.extend_from_slice(&record_offset.to_le_bytes());
         out.extend_from_slice(&entry.image_size.to_le_bytes());
 
         // 256-byte hash
@@ -288,12 +339,29 @@ pub fn rehash_entry(entry: &mut BinpkgEntry) {
 #[cfg(test)]
 mod tests {
     use super::{parse_binpkg, serialize_binpkg, BinpkgEntry, BinpkgResult, BundledFlashConfig};
+    use sha2::Digest;
+
+    fn test_header() -> Vec<u8> {
+        let mut header = vec![0; 52];
+        header[..8].copy_from_slice(b"111\0\0\0\0\0");
+        header[8..12].copy_from_slice(b"bpkg");
+        header[20..28].copy_from_slice(b"SHA256\0\0");
+        header
+    }
+
+    fn encoded() -> Vec<u8> {
+        serialize_binpkg(&BinpkgResult {
+            product_name: "test".into(),
+            raw_header: test_header(),
+            entries: vec![entry("app", "AP", b"payload")],
+        })
+    }
 
     #[test]
     fn parses_transport_config_case_insensitively() {
         let package = BinpkgResult {
             product_name: "test".to_string(),
-            raw_header: vec![0; 0x34],
+            raw_header: test_header(),
             entries: vec![entry(
                 "board_UsB.BaSeInI",
                 "CFG",
@@ -312,9 +380,19 @@ mod tests {
 
     #[test]
     fn parses_pkgmode_product_name() {
-        let mut package = vec![0u8; 0x1d8];
-        package[0x38..0x3f].copy_from_slice(b"pkgmode");
-        package[0x190..0x19a].copy_from_slice(b"YCOM_718PM");
+        let mut package = test_header();
+        package[28..30].copy_from_slice(&1u16.to_le_bytes());
+        package[30..32].copy_from_slice(&140u16.to_le_bytes());
+        package.resize(192, 0);
+        package[52..56].copy_from_slice(&1u32.to_le_bytes());
+        package[56..63].copy_from_slice(b"pkgmode");
+        package[120..124].copy_from_slice(&1u32.to_le_bytes());
+        package[28..30].copy_from_slice(&2u16.to_le_bytes());
+        package[30..32].copy_from_slice(&280u16.to_le_bytes());
+        package.resize(332, 0);
+        package[192..196].copy_from_slice(&2u32.to_le_bytes());
+        package[196..207].copy_from_slice(b"productname");
+        package[260..270].copy_from_slice(b"YCOM_718PM");
 
         let parsed = parse_binpkg(&package, false).unwrap();
 
@@ -326,7 +404,7 @@ mod tests {
     fn self_contained_package_selects_usb_and_uart_configs() {
         let package = BinpkgResult {
             product_name: "fixture".to_string(),
-            raw_header: vec![0; 0x34],
+            raw_header: test_header(),
             entries: vec![
                 entry(
                     "board_usb.baseini",
@@ -370,7 +448,7 @@ mod tests {
     fn missing_optional_config_uses_defaults() {
         let package = BinpkgResult {
             product_name: "fixture".to_string(),
-            raw_header: vec![0; 0x34],
+            raw_header: test_header(),
             entries: vec![entry("ap.bin", "AP", &[1])],
         };
         assert_eq!(
@@ -383,7 +461,7 @@ mod tests {
     fn malformed_recognized_config_values_are_rejected() {
         let package = BinpkgResult {
             product_name: "fixture".to_string(),
-            raw_header: vec![0; 0x34],
+            raw_header: test_header(),
             entries: vec![entry(
                 "board_uart.baseini",
                 "CFG",
@@ -401,7 +479,7 @@ mod tests {
             flash_size: data.len() as u32,
             offset: 0,
             image_size: data.len() as u32,
-            hash: String::new(),
+            hash: hex::encode(sha2::Sha256::digest(data)),
             image_type: image_type.to_string(),
             vt: 0,
             vtsize: 0,
@@ -409,5 +487,95 @@ mod tests {
             pdata: 0,
             data: Some(data.to_vec()),
         }
+    }
+    #[test]
+    fn validates_payload_hash_without_retaining_data() {
+        let mut bytes = encoded();
+        assert!(parse_binpkg(&bytes, false).unwrap().entries[0]
+            .data
+            .is_none());
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(parse_binpkg(&bytes, false)
+            .unwrap_err()
+            .to_string()
+            .contains("hash mismatch"));
+    }
+
+    #[test]
+    fn rejects_unknown_headers_counts_offsets_extensions_and_trailing_data() {
+        for (offset, value) in [
+            (0, 0),
+            (8, 0),
+            (20, 0),
+            (16, 2),
+            (52 + 72, 0),
+            (52 + 352, 1),
+        ] {
+            let mut bytes = encoded();
+            bytes[offset] = value;
+            assert!(
+                parse_binpkg(&bytes, true).is_err(),
+                "accepted mutation at {offset}"
+            );
+        }
+        for suffix in [vec![0], vec![0xff; 364]] {
+            let mut bytes = encoded();
+            bytes.extend(suffix);
+            assert!(parse_binpkg(&bytes, true)
+                .unwrap_err()
+                .to_string()
+                .contains("trailing"));
+        }
+    }
+
+    #[test]
+    fn truncated_and_malformed_packages_never_parse() {
+        let bytes = encoded();
+        for end in 0..bytes.len() {
+            assert!(
+                parse_binpkg(&bytes[..end], true).is_err(),
+                "accepted truncated length {end}"
+            );
+        }
+        let mut bytes = bytes.clone();
+        bytes[52 + 76..52 + 80].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_binpkg(&bytes, true).is_err());
+        let mut bytes = encoded();
+        bytes[52] = 0xff;
+        assert!(parse_binpkg(&bytes, true).is_err());
+    }
+
+    #[test]
+    fn serializer_refreshes_count_and_record_offsets() {
+        let bytes = encoded();
+        let parsed = parse_binpkg(&bytes, true).unwrap();
+        assert_eq!(parsed.entries[0].offset, 52);
+        assert_eq!(serialize_binpkg(&parsed), bytes);
+    }
+    #[test]
+    fn rejects_unverified_attributes_and_inconsistent_extension_sizes() {
+        let mut valid = test_header();
+        valid[28..30].copy_from_slice(&1u16.to_le_bytes());
+        valid[30..32].copy_from_slice(&140u16.to_le_bytes());
+        valid.resize(192, 0);
+        valid[52..56].copy_from_slice(&1u32.to_le_bytes());
+        valid[56..63].copy_from_slice(b"pkgmode");
+        valid[120..124].copy_from_slice(&1u32.to_le_bytes());
+        assert!(parse_binpkg(&valid, false).is_ok());
+        for (offset, value) in [(28, 2), (30, 139), (52, 99), (56, b'x'), (120, 2), (124, 1)] {
+            let mut bytes = valid.clone();
+            bytes[offset] = value;
+            assert!(
+                parse_binpkg(&bytes, false).is_err(),
+                "attribute mutation {offset}"
+            );
+        }
+        valid[28..30].copy_from_slice(&2u16.to_le_bytes());
+        valid[30..32].copy_from_slice(&280u16.to_le_bytes());
+        valid.extend_from_within(52..192);
+        assert!(parse_binpkg(&valid, false)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate"));
     }
 }

@@ -73,7 +73,10 @@ pub use flash::session::{
 pub use package::binpkg::{
     parse_binpkg, rehash_entry, serialize_binpkg, BinpkgEntry, BinpkgResult, BundledFlashConfig,
 };
-pub use package::plan::{plan_binpkg_images, PackageSelection, PlannedImage};
+pub use package::plan::{
+    binpkg_entry_target, entry_class, plan_binpkg_images, plan_selected_binpkg_images, EntryClass,
+    EntrySelection, PackageSelection, PlannedImage,
+};
 pub use serial::detect::{
     find_download_port_now, wait_for_download_port, DownloadPort, DOWNLOAD_PID, DOWNLOAD_VID,
 };

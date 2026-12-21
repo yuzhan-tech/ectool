@@ -10,7 +10,6 @@ use std::path::PathBuf;
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
-
     /// Enable debug logging
     #[arg(short, long, global = true)]
     pub debug: bool,
@@ -22,50 +21,67 @@ pub enum Transport {
     Uart,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum FirmwareClass {
+    Bl,
+    Ap,
+    Cp,
+    Pkgflx,
+}
+
 #[derive(Args)]
 pub struct DownloadArgs {
     /// Download port, or "auto" to find exactly VID:PID 17D1:0001
     #[arg(short, long, default_value = "auto")]
     pub port: String,
-
     /// Download transport [default: usb for a 17D1:0001 port, otherwise uart]
     #[arg(short = 't', long, value_enum)]
     pub transport: Option<Transport>,
-
     /// Vendor agentboot.bin matching this chip and transport
     #[arg(long)]
     pub agentboot: PathBuf,
-
     /// Baud rate requested when starting agentboot
     #[arg(long)]
     pub agent_baud: Option<u32>,
-
-    /// Seconds to wait for the download port
+    /// Seconds to poll OS download-port enumeration (not BootROM readiness)
     #[arg(long, default_value_t = 120)]
     pub wait: u64,
 }
 
+#[derive(Args, Default)]
+pub struct SelectionArgs {
+    /// Exact, case-sensitive package entry names (repeat or comma-separated)
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["class", "interactive"])]
+    pub entry: Vec<String>,
+    /// Stable zero-based entry indices shown by inspect (repeat or comma-separated)
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["class", "interactive"])]
+    pub entry_index: Vec<usize>,
+    /// Firmware classes to include (repeat or comma-separated)
+    #[arg(long, value_enum, value_delimiter = ',', conflicts_with_all = ["entry", "entry_index", "interactive"])]
+    pub class: Vec<FirmwareClass>,
+    /// Terminal checkbox selector, followed by plan review and confirmation
+    #[arg(long, conflicts_with_all = ["entry", "entry_index", "class"])]
+    pub interactive: bool,
+}
+
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Flash all or selected images from an EigenComm .binpkg
+    /// Validate a package and list every entry, including metadata
+    Inspect { file: PathBuf },
+    /// Flash supported package firmware (default: BL/AP/CP/PKGFLX in package order)
     Flash {
-        /// Firmware package
+        /// Firmware package, identified by validated contents rather than suffix
         file: PathBuf,
-
         #[command(flatten)]
         download: DownloadArgs,
-
-        /// Explicit AT port used to send AT+ECRST=delay,99 when needed
+        #[command(flatten)]
+        selection: SelectionArgs,
+        /// Explicit AT serial port used to send AT+ECRST=delay,99
         #[arg(long)]
         at_port: Option<String>,
-
         /// Baud rate for --at-port
         #[arg(long, default_value_t = 115200)]
         at_baud: u32,
-
-        /// Flash only selected image classes (bl, ap, cp)
-        #[arg(long, value_delimiter = ',')]
-        only: Vec<String>,
     },
 
     /// Erase a raw AP-flash range
@@ -205,6 +221,39 @@ mod tests {
         ]);
 
         assert!(result.is_err());
+    }
+    #[test]
+    fn selection_modes_are_exclusive_and_lists_form_unions() {
+        for args in [
+            vec!["--entry", "ap", "--class", "ap"],
+            vec!["--entry-index", "1", "--class", "ap"],
+            vec!["--interactive", "--entry", "ap"],
+            vec!["--only", "ap"],
+        ] {
+            let mut command = vec!["ectool", "flash", "package", "--agentboot", "agent"];
+            command.extend(args);
+            assert!(Cli::try_parse_from(command).is_err());
+        }
+        let cli = Cli::try_parse_from([
+            "ectool",
+            "flash",
+            "package",
+            "--agentboot",
+            "agent",
+            "--entry",
+            "ap,cp",
+            "--entry",
+            "updater",
+            "--entry-index",
+            "2,3",
+        ])
+        .unwrap();
+        if let Commands::Flash { selection, .. } = cli.command {
+            assert_eq!(selection.entry, ["ap", "cp", "updater"]);
+            assert_eq!(selection.entry_index, [2, 3]);
+        } else {
+            panic!("expected flash");
+        }
     }
 
     #[test]

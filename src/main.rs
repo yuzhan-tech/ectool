@@ -2,14 +2,17 @@ mod cli;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use cli::{Cli, Commands, DownloadArgs, Transport};
+use cli::{Cli, Commands, DownloadArgs, FirmwareClass, SelectionArgs, Transport};
+use dialoguer::{theme::ColorfulTheme, Confirm, MultiSelect};
 use ectool::{
-    find_download_port_now, open_port, parse_binpkg, plan_binpkg_images, resolve_transfer_config,
-    wait_for_download_port, AgentBootConfig, BinpkgResult, DownloadPort, FlashSession,
-    PackageSelection, PortType, TransferOverrides,
+    binpkg_entry_target, entry_class, find_download_port_now, open_port, parse_binpkg,
+    plan_selected_binpkg_images, resolve_transfer_config, wait_for_download_port, AgentBootConfig,
+    BinpkgResult, DownloadPort, EntryClass, EntrySelection, FlashSession, FlashStorage,
+    PackageSelection, PlannedImage, PortType, TransferOverrides,
 };
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::time::Duration;
 
@@ -47,14 +50,6 @@ fn select_port_type(requested: Option<Transport>, port: &DownloadPort) -> PortTy
 }
 
 fn load_package(path: &Path) -> Result<BinpkgResult> {
-    if path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| !extension.eq_ignore_ascii_case("binpkg"))
-        .unwrap_or(true)
-    {
-        bail!("flash accepts an EigenComm .binpkg file");
-    }
     let data = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
     parse_binpkg(&data, true).with_context(|| format!("Failed to parse {}", path.display()))
 }
@@ -151,25 +146,189 @@ fn start_session(
     )
 }
 
-fn package_selection(only: &[String]) -> Result<PackageSelection> {
-    if only.is_empty() {
-        return Ok(PackageSelection::all());
+fn package_selection(args: &SelectionArgs) -> EntrySelection {
+    if !args.entry.is_empty() || !args.entry_index.is_empty() {
+        return EntrySelection::Entries {
+            names: args.entry.clone(),
+            indices: args.entry_index.clone(),
+        };
     }
-
-    let mut selection = PackageSelection {
+    if args.class.is_empty() {
+        return EntrySelection::All;
+    }
+    let mut selected = PackageSelection {
         bootloader: false,
         ap: false,
         cp: false,
+        pkgflx: false,
     };
-    for item in only {
-        match item.trim().to_ascii_lowercase().as_str() {
-            "bl" => selection.bootloader = true,
-            "ap" => selection.ap = true,
-            "cp" => selection.cp = true,
-            _ => bail!("Unknown --only image class {item:?}; expected bl, ap, or cp"),
+    for class in &args.class {
+        match class {
+            FirmwareClass::Bl => selected.bootloader = true,
+            FirmwareClass::Ap => selected.ap = true,
+            FirmwareClass::Cp => selected.cp = true,
+            FirmwareClass::Pkgflx => selected.pkgflx = true,
         }
     }
-    Ok(selection)
+    EntrySelection::Classes(selected)
+}
+
+fn storage_name(storage: FlashStorage) -> &'static str {
+    match storage {
+        FlashStorage::ApFlash => "ap-flash",
+        FlashStorage::CpFlash => "cp-flash",
+    }
+}
+
+/// Prints left-aligned columns separated by two spaces.
+fn print_table<const N: usize>(rows: &[[String; N]]) {
+    let widths: [usize; N] = std::array::from_fn(|column| {
+        rows.iter()
+            .map(|row| row[column].chars().count())
+            .max()
+            .unwrap_or(0)
+    });
+    for row in rows {
+        let line: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(cell, width)| format!("{cell:<width$}"))
+            .collect();
+        println!("{}", line.join("  ").trim_end());
+    }
+}
+
+fn inspect_package(package: &BinpkgResult) {
+    println!(
+        "Product: {} | physical flash capacity: UNKNOWN",
+        package.product_name
+    );
+    let mut rows = vec![[
+        "INDEX",
+        "NAME",
+        "CLASS",
+        "STATUS",
+        "STORAGE",
+        "PACKAGE_ADDRESS",
+        "RESOLVED_TARGET",
+        "SIZE",
+        "DECLARED_ALLOCATION",
+    ]
+    .map(String::from)];
+    let mut problems = Vec::new();
+    for (index, entry) in package.entries.iter().enumerate() {
+        let (status, storage, target) = match binpkg_entry_target(package, entry) {
+            Ok(Some(target)) => {
+                let status = match plan_selected_binpkg_images(
+                    package,
+                    &EntrySelection::Entries {
+                        names: vec![],
+                        indices: vec![index],
+                    },
+                ) {
+                    Ok(_) => "flashable",
+                    Err(error) => {
+                        // Kept out of the table so a long reason cannot widen it.
+                        problems.push(format!("Entry {index} is invalid: {error}"));
+                        "invalid"
+                    }
+                };
+                (
+                    status,
+                    storage_name(target.storage),
+                    format!("0x{:08X}", target.address),
+                )
+            }
+            Ok(None) => ("metadata", "-", "-".into()),
+            Err(_) => ("unsupported", "-", "-".into()),
+        };
+        rows.push([
+            index.to_string(),
+            entry.name.clone(),
+            entry.image_type.clone(),
+            status.into(),
+            storage.into(),
+            format!("0x{:08X}", entry.addr),
+            target,
+            entry.image_size.to_string(),
+            entry.flash_size.to_string(),
+        ]);
+    }
+    print_table(&rows);
+    for problem in problems {
+        println!("{problem}");
+    }
+    println!("Target addresses are passed unchanged from package entries; agent storage mappings are unverified. Declared allocations are not total physical capacity.");
+}
+
+fn report_unsupported(package: &BinpkgResult) {
+    for (index, entry) in package.entries.iter().enumerate() {
+        if entry_class(entry) == EntryClass::Unsupported {
+            eprintln!("Unsupported loadable entry {index}: {} ({}). It cannot be flashed; default selection fails. Use an explicit supported selection to exclude it.", entry.name, entry.image_type);
+        }
+    }
+}
+
+fn interactive_selection(package: &BinpkgResult) -> Result<EntrySelection> {
+    if !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+        || !std::io::stderr().is_terminal()
+    {
+        bail!("--interactive requires a terminal for input and display");
+    }
+    inspect_package(package);
+    let mut indices = Vec::new();
+    let mut labels = Vec::new();
+    for (index, entry) in package.entries.iter().enumerate() {
+        if matches!(
+            entry_class(entry),
+            EntryClass::Metadata | EntryClass::Unsupported
+        ) {
+            continue;
+        }
+        // An invalid supported entry must be reported, not silently removed.
+        plan_selected_binpkg_images(
+            package,
+            &EntrySelection::Entries {
+                names: vec![],
+                indices: vec![index],
+            },
+        )?;
+        indices.push(index);
+        labels.push(format!(
+            "[{index}] {} ({}, {} bytes)",
+            entry.name, entry.image_type, entry.image_size
+        ));
+    }
+    if indices.is_empty() {
+        bail!("package has no supported flashable entries");
+    }
+    let checked = vec![true; labels.len()];
+    let selected = MultiSelect::with_theme(&ColorfulTheme::default())
+        .with_prompt("Select firmware (Space toggles, Enter reviews; metadata cannot be selected)")
+        .items(&labels)
+        .defaults(&checked)
+        .interact_opt()?
+        .context("Selection cancelled before opening the download port")?;
+    Ok(EntrySelection::Entries {
+        names: vec![],
+        indices: selected.into_iter().map(|choice| indices[choice]).collect(),
+    })
+}
+
+fn print_plan(plan: &[PlannedImage<'_>]) {
+    println!("Flash plan (package order; physical capacity UNKNOWN):");
+    for image in plan {
+        println!(
+            "  [{}] {} | {} | {} | target 0x{:08X} | {} bytes",
+            image.index,
+            image.entry.name,
+            image.entry.image_type,
+            storage_name(image.target.storage),
+            image.target.address,
+            image.entry.image_size
+        );
+    }
 }
 
 fn progress_bar(total: u64, label: &str) -> ProgressBar {
@@ -189,11 +348,25 @@ fn flash_package(
     file: &Path,
     args: &DownloadArgs,
     at_port: Option<(&str, u32)>,
-    only: &[String],
+    selection_args: &SelectionArgs,
 ) -> Result<()> {
     let package = load_package(file)?;
-    let selection = package_selection(only)?;
-    let plan = plan_binpkg_images(&package, selection)?;
+    report_unsupported(&package);
+    let selection = if selection_args.interactive {
+        interactive_selection(&package)?
+    } else {
+        package_selection(selection_args)
+    };
+    let plan = plan_selected_binpkg_images(&package, &selection)?;
+    print_plan(&plan);
+    if selection_args.interactive
+        && !Confirm::with_theme(&ColorfulTheme::default())
+            .with_prompt("Flash exactly this plan?")
+            .default(false)
+            .interact()?
+    {
+        bail!("Flash cancelled before opening the download port");
+    }
     log::info!("Package product: {}", package.product_name);
     let mut session = start_session(args, at_port, Some(&package))?;
 
@@ -266,17 +439,22 @@ fn main() -> Result<()> {
         .init();
 
     match cli.command {
+        Commands::Inspect { file } => {
+            let package = load_package(&file)?;
+            inspect_package(&package);
+            Ok(())
+        }
         Commands::Flash {
             file,
             download,
             at_port,
             at_baud,
-            only,
+            selection,
         } => flash_package(
             &file,
             &download,
             at_port.as_deref().map(|port| (port, at_baud)),
-            &only,
+            &selection,
         ),
         Commands::Erase {
             address,
@@ -324,7 +502,6 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn transport_is_inferred_from_the_port_unless_requested() {
         let port = |verified_usb_download| DownloadPort {
@@ -341,16 +518,33 @@ mod tests {
     }
 
     #[test]
-    fn cli_image_selection_is_typed_and_validated() {
-        assert_eq!(package_selection(&[]).unwrap(), PackageSelection::all());
+    fn cli_selection_forms_class_unions_or_exact_entries() {
         assert_eq!(
-            package_selection(&["ap".to_string(), "CP".to_string()]).unwrap(),
-            PackageSelection {
+            package_selection(&SelectionArgs::default()),
+            EntrySelection::All
+        );
+        assert_eq!(
+            package_selection(&SelectionArgs {
+                class: vec![FirmwareClass::Ap, FirmwareClass::Cp, FirmwareClass::Ap],
+                ..Default::default()
+            }),
+            EntrySelection::Classes(PackageSelection {
                 bootloader: false,
                 ap: true,
                 cp: true,
+                pkgflx: false
+            })
+        );
+        assert_eq!(
+            package_selection(&SelectionArgs {
+                entry: vec!["exact".into()],
+                entry_index: vec![3],
+                ..Default::default()
+            }),
+            EntrySelection::Entries {
+                names: vec!["exact".into()],
+                indices: vec![3]
             }
         );
-        assert!(package_selection(&["script".to_string()]).is_err());
     }
 }

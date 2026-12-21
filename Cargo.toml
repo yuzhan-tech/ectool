@@ -11,7 +11,13 @@ categories = ["command-line-utilities", "embedded", "hardware-support"]
 
 [features]
 default = ["cli", "unilog"]
-cli = ["dep:clap", "dep:env_logger", "dep:indicatif", "unilog"]
+cli = [
+    "dep:clap",
+    "dep:env_logger",
+    "dep:indicatif",
+    "dep:dialoguer",
+    "unilog",
+]
 unilog = ["dep:chrono"]
 
 [[bin]]
@@ -24,6 +30,7 @@ anyhow = "1"
 chrono = { version = "0.4", optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
 crc32fast = "1"
+dialoguer = { version = "0.11", default-features = false, optional = true }
 env_logger = { version = "0.11", optional = true }
 hex = "0.4"
 indicatif = { version = "0.17", optional = true }

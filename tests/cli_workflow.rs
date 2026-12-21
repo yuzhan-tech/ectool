@@ -1,0 +1,175 @@
+#![cfg(feature = "cli")]
+
+use ectool::{rehash_entry, serialize_binpkg, BinpkgEntry, BinpkgResult};
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn entry(name: &str, class: &str, address: u32) -> BinpkgEntry {
+    let mut entry = BinpkgEntry {
+        name: name.into(),
+        image_type: class.into(),
+        addr: address,
+        flash_size: 4,
+        offset: 0,
+        image_size: 4,
+        hash: String::new(),
+        vt: 0,
+        vtsize: 0,
+        rsvd: 0,
+        pdata: 0,
+        data: Some(vec![1, 2, 3, 4]),
+    };
+    rehash_entry(&mut entry);
+    entry
+}
+
+fn package(path: &Path, entries: Vec<BinpkgEntry>) {
+    let mut header = vec![0; 52];
+    header[..8].copy_from_slice(b"111\0\0\0\0\0");
+    header[8..12].copy_from_slice(b"bpkg");
+    header[20..28].copy_from_slice(b"SHA256\0\0");
+    fs::write(
+        path,
+        serialize_binpkg(&BinpkgResult {
+            product_name: "unknown".into(),
+            raw_header: header,
+            entries,
+        }),
+    )
+    .unwrap();
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ectool"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+fn flash(file: &Path, agent: &Path, flags: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ectool"));
+    command
+        .arg("flash")
+        .arg(file)
+        .arg("--agentboot")
+        .arg(agent)
+        .args(flags)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn inspect_uses_content_and_lists_metadata_and_stable_indices() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("firmware.anything");
+    package(
+        &path,
+        vec![
+            entry("configuration.json", "XPKGDCMN", 0),
+            entry("app", "AP", 0x880000),
+            entry("updater", "PKGFLX", 0xa58000),
+        ],
+    );
+    let output = run(&["inspect", path.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    let table: Vec<&str> = text.lines().skip(1).take(4).collect();
+    assert_eq!(
+        table,
+        [
+            "INDEX  NAME                CLASS     STATUS     STORAGE   PACKAGE_ADDRESS  RESOLVED_TARGET  SIZE  DECLARED_ALLOCATION",
+            "0      configuration.json  XPKGDCMN  metadata   -         0x00000000       -                4     4",
+            "1      app                 AP        flashable  ap-flash  0x00880000       0x00880000       4     4",
+            "2      updater             PKGFLX    flashable  ap-flash  0x00A58000       0x00A58000       4     4",
+        ]
+    );
+    assert!(text.contains("UNKNOWN"));
+}
+
+#[test]
+fn default_and_class_plans_include_pkgflx_and_keep_package_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("firmware");
+    let agent = temp.path().join("missing-agent");
+    package(
+        &path,
+        vec![
+            entry("config.ini", "CFG", 0),
+            entry("updater", "PKGFLX", 0xa58000),
+            entry("app", "AP", 0x880000),
+        ],
+    );
+    for flags in [vec![], vec!["--class", "ap,pkgflx", "--class", "ap"]] {
+        let output = flash(&path, &agent, &flags);
+        assert!(stderr(&output).contains("Failed to read agentboot"));
+        let text = stdout(&output);
+        assert!(text.find("[1] updater").unwrap() < text.find("[2] app").unwrap());
+        assert!(!text.contains("config.ini"));
+        assert!(text.contains("target 0x00A58000"));
+        assert!(text.contains("target 0x00880000"));
+    }
+}
+
+#[test]
+fn ambiguous_names_error_and_explicit_index_disambiguates_before_device_io() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("firmware");
+    let agent = temp.path().join("missing-agent");
+    package(
+        &path,
+        vec![
+            entry("duplicate", "AP", 0x880000),
+            entry("duplicate", "PKGFLX", 0xa58000),
+        ],
+    );
+    let named = flash(&path, &agent, &["--entry", "duplicate"]);
+    assert!(stderr(&named).contains("duplicate package name"));
+    assert!(!stderr(&named).contains("Failed to read agentboot"));
+    let indexed = flash(&path, &agent, &["--entry-index", "1"]);
+    assert!(stderr(&indexed).contains("Failed to read agentboot"));
+    assert!(stdout(&indexed).contains("[1] duplicate"));
+    assert!(!stdout(&indexed).contains("[0] duplicate"));
+}
+
+#[test]
+fn unsupported_loadable_entries_are_reported_and_default_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("firmware");
+    let agent = temp.path().join("missing-agent");
+    package(
+        &path,
+        vec![entry("unknown", "OTHER", 0), entry("app", "AP", 0x880000)],
+    );
+    let output = flash(&path, &agent, &[]);
+    assert!(stderr(&output).contains("Unsupported loadable entry 0"));
+    assert!(!stderr(&output).contains("Failed to read agentboot"));
+    let output = flash(&path, &agent, &["--entry", "app"]);
+    assert!(stderr(&output).contains("Unsupported loadable entry 0"));
+    assert!(stderr(&output).contains("Failed to read agentboot"));
+}
+
+#[test]
+fn all_payloads_are_checked_even_when_corrupt_metadata_is_unselected() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("firmware.hbinpkg");
+    let agent = temp.path().join("missing-agent");
+    package(
+        &path,
+        vec![
+            entry("app", "AP", 0x880000),
+            entry("config.json", "XPKGDCMN", 0),
+        ],
+    );
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, bytes).unwrap();
+    let output = flash(&path, &agent, &["--entry", "app"]);
+    assert!(stderr(&output).contains("payload hash mismatch"));
+    assert!(!stderr(&output).contains("Failed to read agentboot"));
+}
