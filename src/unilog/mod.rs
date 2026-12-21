@@ -564,6 +564,10 @@ fn run_inner(
 /// Replay a captured byte file through the same decode pipeline as the live
 /// path, so a `--out-file` capture (or an EPAT `RecvDump/*.bin` dump) can be decoded
 /// offline. EPAT dump framing is stripped automatically when present.
+///
+/// Each line is stamped with the record's device time (EPAT `UE Time`,
+/// `f1:f2:f3:f4`), not the host clock, so replay output never claims the replay
+/// moment as the capture time.
 fn replay_from_file(
     path: &Path,
     db: Option<&comdb::Comdb>,
@@ -598,7 +602,7 @@ fn replay_from_file(
     for rec in &records {
         if raw_mode {
             if filters.accepts_raw(rec) {
-                println!("{}", output::render_raw(rec));
+                println!("{}", output::render_raw_replay(rec));
                 printed += 1;
             }
         } else if let Some(db) = db {
@@ -610,7 +614,7 @@ fn replay_from_file(
             if !filters.accepts(rec, &line) {
                 continue;
             }
-            println!("{}", output::render_decoded(&line));
+            println!("{}", output::render_decoded_replay(&line, rec.device_time));
             printed += 1;
         }
     }

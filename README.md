@@ -189,6 +189,10 @@ port/baud, binary output, append, and live version-check options. Use `--raw`
 instead of `--comdb` for undecoded records. Live decoded capture retains the
 `--comdb-version-check default|strict|off` policy: default probes and
 warns on unavailable/mismatched versions, strict stops, and off skips probing.
+Live lines are stamped with the host clock (`[HH:MM:SS.mmm]`). Replayed
+`--decode` lines are stamped with the device time recovered from the capture,
+in EPAT's `UE Time` form (`[00:0059:00:16032]`); a record without one shows
+`[--:----:--:-----]`. Replay never prints the host clock.
 Live baud defaults to `3000000`;
 physical UART must match firmware, while USB CDC ignores the host line rate.
 Override it with `--baud` when needed.
