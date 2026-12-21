@@ -333,15 +333,15 @@ fn version_diagnostics(data: &[u8]) -> String {
         return "empty response".to_string();
     }
 
-    let words = data
-        .chunks_exact(4)
-        .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+    let (chunks, remainder) = data.as_chunks::<4>();
+    let words = chunks
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
         .map(|word| format!("0x{word:08X}"))
         .collect::<Vec<_>>();
-    let remainder = data.len() % 4;
     if words.is_empty() {
         format!("{} byte(s), hex={}", data.len(), hex::encode(data))
-    } else if remainder == 0 {
+    } else if remainder.is_empty() {
         format!("{} byte(s), words=[{}]", data.len(), words.join(", "))
     } else {
         format!(

@@ -193,10 +193,8 @@ fn extract_fmt(call: &str) -> Option<(String, bool)> {
         (false, r)
     } else if let Some(r) = trimmed.strip_prefix("swLogInternalPrintf(") {
         (false, r)
-    } else if let Some(r) = trimmed.strip_prefix("swLogInternalDump(") {
-        (true, r)
     } else {
-        return None;
+        (true, trimmed.strip_prefix("swLogInternalDump(")?)
     };
     let rest = rest.strip_suffix(')')?;
     let rest = rest.trim();

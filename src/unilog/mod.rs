@@ -352,13 +352,8 @@ pub fn run(args: UnilogArgs) -> Result<()> {
     let mut port_name =
         port.ok_or_else(|| anyhow::anyhow!("live UniLog capture requires --port <PORT>"))?;
 
-    let mut serial = match open_unilog_port(&port_name, baud) {
-        Ok(serial) => {
-            log::info!("Open {} at {} baud", port_name, baud);
-            serial
-        }
-        Err(e) => return Err(e),
-    };
+    let mut serial = open_unilog_port(&port_name, baud)?;
+    log::info!("Open {} at {} baud", port_name, baud);
 
     let mut buf = [0u8; READ_BUF_SIZE];
     let mut capture = capture::EpatStreamDecoder::default();
