@@ -9,7 +9,7 @@ use super::burn::{
     ImageTarget, ImageTransferOptions,
 };
 use super::consts::SyncType;
-use super::sync::burn_sync;
+use super::sync::{burn_sync, burn_sync_attempts};
 use crate::package::binpkg::BinpkgResult;
 use crate::serial::port::PortType;
 
@@ -108,6 +108,7 @@ pub fn resolve_transfer_config(
 pub struct FlashSession {
     port: Box<dyn FlashTransport>,
     transfer: TransferConfig,
+    recovery_reset: bool,
 }
 
 impl FlashSession {
@@ -154,7 +155,25 @@ impl FlashSession {
             })?;
         }
 
-        Ok(Self { port, transfer })
+        Ok(Self {
+            port,
+            transfer,
+            recovery_reset: true,
+        })
+    }
+
+    /// Choose whether a failed read or erase resets the device (default: on).
+    ///
+    /// One-shot callers keep the default so a failure leaves the device
+    /// rebooted. Interactive callers turn it off to report the error and keep
+    /// using the running agent.
+    pub fn set_recovery_reset(&mut self, enabled: bool) {
+        self.recovery_reset = enabled;
+    }
+
+    /// Check briefly whether AgentBoot still answers the LPC handshake.
+    pub fn is_responsive(&mut self) -> bool {
+        burn_sync_attempts(self.port.as_mut(), SyncType::Lpc, 2, 3).is_ok()
     }
 
     /// Flash one caller-defined image target.
@@ -230,6 +249,9 @@ impl FlashSession {
             Ok(value) => return Ok(value),
             Err(error) => error,
         };
+        if !self.recovery_reset {
+            return Err(operation_error);
+        }
 
         match reset_port(self.port.as_mut()) {
             Ok(()) => Err(operation_error)
@@ -1466,6 +1488,20 @@ mod tests {
                 (0x83_0000, 0x2000),
             ]
         );
+    }
+
+    #[test]
+    fn disabled_recovery_reset_keeps_the_agent_running_after_a_failure() {
+        let (mut session, state) = start_mock(PortType::Usb, std::iter::empty(), true, [true]);
+        session.set_recovery_reset(false);
+
+        let error = session.erase(0, 0).unwrap_err();
+
+        assert!(format!("{error:#}").contains("erase size must be greater than zero"));
+        assert!(!format!("{error:#}").contains("device reset"));
+        assert_eq!(state.lock().unwrap().reset_count, 0);
+        assert!(session.is_responsive());
+        session.read(0x1234, 1).unwrap();
     }
 
     #[test]

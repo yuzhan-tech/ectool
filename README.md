@@ -42,6 +42,10 @@ not establish a universal storage-relative or absolute-address contract.
 Existing image-kind/storage rules remain; erase and dump have no implemented
 AP/CP storage selector. Hardware interpretation and capacity remain unverified.
 
+Each command loads AgentBoot and reboots the device when it is done. To run
+several commands in one AgentBoot session, use `ectool shell` (see
+[Shell](#shell)).
+
 `--wait` polls OS port enumeration only, every 100 ms. An already-enumerated
 USB-to-UART adapter returns immediately even if the module is off. It does not
 control BootROM synchronization or total operation time. For an externally
@@ -152,9 +156,34 @@ memory-read operation, not a newly verified flash-relative read. It refuses to
 overwrite an existing output file. Erase/dump do not offer a pretend storage
 selector. There is no `unsafe` namespace, `--yes`, or `--dry-run` option.
 
-A successful package/image flash explicitly resets the device. After AgentBoot
-starts, failed diagnostic operations attempt a recovery reset while retaining
-the original error. There is no standalone reset command.
+A successful command resets the device. After AgentBoot starts, failed
+diagnostic operations attempt a recovery reset while retaining the original
+error.
+
+## Shell
+
+`ectool shell` loads AgentBoot once and runs commands at a prompt. Each line
+uses the same syntax as the one-shot command, without the port and AgentBoot
+options. This lets you erase, rewrite and check firmware even when the
+firmware being replaced is the one that would enter download mode.
+
+```sh
+ectool shell --agentboot /path/to/agentboot_usb.bin
+ectool> dump --address 0x00A58000 --size 0xC8000 -o app.bin
+ectool> erase --unsafe --address 0x00A58000 --size 0xC8000
+ectool> flash-image app.bin --unsafe --image-type ap --storage ap-flash --address 0x00A58000
+ectool> exit
+```
+
+Lines accept `flash`, `flash-image`, `erase`, `dump`, `inspect`, `help` and
+`exit`. Raw writes and erases still need `--unsafe`. A failed command reports
+its error and returns to the prompt with AgentBoot still running; if AgentBoot
+stops answering, the shell says so and exits. `exit`, Ctrl-D or Ctrl-C at the
+prompt leaves AgentBoot and boots the normal firmware.
+
+Commands can also come from `--script FILE` or piped standard input, one per
+line (`#` starts a comment). The shell then stops at the first failure, boots
+the normal firmware and exits with an error.
 
 ## UniLog
 

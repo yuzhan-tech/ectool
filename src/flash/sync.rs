@@ -13,12 +13,22 @@ pub fn burn_sync(
     sync_type: SyncType,
     counter: u32,
 ) -> Result<()> {
+    burn_sync_attempts(port, sync_type, counter, 50)
+}
+
+/// [`burn_sync`] with a caller-chosen number of attempts.
+pub fn burn_sync_attempts(
+    port: &mut (impl FlashTransport + ?Sized),
+    sync_type: SyncType,
+    counter: u32,
+    attempts: u32,
+) -> Result<()> {
     log::debug!("burn_sync {:?} counter={}", sync_type, counter);
 
     let handshake = sync_type.handshake_value();
     let send_buf = handshake.to_le_bytes();
 
-    for _i in 0..50 {
+    for _i in 0..attempts {
         port.clear_input()
             .context("Failed to clear stale data before synchronization")?;
         for _j in 0..counter {

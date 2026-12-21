@@ -36,6 +36,9 @@ AgentBoot 会自动提供地址映射或容量，也不能根据文件名、USB 
 镜像类型和存储选择仍保留已有规则。erase/dump 没有已实现的 AP/CP 存储选择参数，
 真实硬件的地址解释和容量仍待验证。
 
+每条命令都会加载 AgentBoot，并在完成后重启设备。要在同一个 AgentBoot 会话中
+运行多条命令，请使用 `ectool shell`（见[交互式 shell](#交互式-shell)）。
+
 `--wait` 只按每 100 ms 轮询系统端口枚举。USB 转 UART 适配器已枚举时，即使模组
 断电也会立即返回；它不控制 BootROM 同步或整个操作的总时长。USB 转 UART 的外部流程
 应为：让设备进入下载模式、等待配置的延时、再启动下载。端口发现不负责启动就绪策略。
@@ -128,8 +131,30 @@ ectool dump --address 0x00800000 --size 0x1000 --output dump.bin \
 erase/dump 不提供未实现的存储选择器。没有 `unsafe` 子命令空间、`--yes` 或
 `--dry-run` 参数。
 
-烧录成功后会显式复位设备。AgentBoot 启动后，诊断操作失败会尝试恢复复位并保留
-原始错误。没有独立的复位命令。
+命令成功后会复位设备。AgentBoot 启动后，诊断操作失败会尝试恢复复位并保留原始
+错误。
+
+## 交互式 shell
+
+`ectool shell` 只加载一次 AgentBoot，然后在提示符下执行命令。每行语法与对应的
+单次命令相同，只是不带端口和 AgentBoot 参数。即使被替换的固件正是负责进入
+下载模式的那一个，也可以完成擦除、重写和校验。
+
+```sh
+ectool shell --agentboot /path/to/agentboot_usb.bin
+ectool> dump --address 0x00A58000 --size 0xC8000 -o app.bin
+ectool> erase --unsafe --address 0x00A58000 --size 0xC8000
+ectool> flash-image app.bin --unsafe --image-type ap --storage ap-flash --address 0x00A58000
+ectool> exit
+```
+
+每行可用 `flash`、`flash-image`、`erase`、`dump`、`inspect`、`help` 和 `exit`。
+底层写入和擦除仍需 `--unsafe`。命令失败时会报告错误并回到提示符，AgentBoot 保持
+运行；若 AgentBoot 不再响应，shell 会提示并退出。在提示符下输入 `exit`、按
+Ctrl-D 或 Ctrl-C 会退出 AgentBoot 并启动正常固件。
+
+命令也可来自 `--script FILE` 或管道输入，每行一条（`#` 开头为注释）。此时遇到
+第一个失败就停止，启动正常固件并以错误退出。
 
 ## UniLog
 

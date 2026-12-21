@@ -1,7 +1,7 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
-pub const RAW_ADDRESS_WARNING: &str = "WARNING: Raw address interpretation and AP/CP erase/dump storage selection are not verified across agents/chips. Flash capacity is UNKNOWN: ectool does not discover it from AgentBoot, and entry allocations are not total capacity. An arbitrary AgentBoot cannot be assumed to report mappings or capacity automatically. Do not infer capacity from filenames, USB IDs, or address thresholds, or assume an agent rejects out-of-range access. Wrong storage/address interpretation can access an unintended region; an agent success response does not prove the intended destination. See docs/address-storage-todo.md. Addresses are passed unchanged; ectool applies no host-side address conversion.";
+pub const RAW_ADDRESS_WARNING: &str = "WARNING: Addresses are passed unchanged and validated only by the agent. Erase and dump use memory-mapped addresses (main flash at 0x00800000); the address alone selects the flash.";
 
 #[derive(Parser)]
 #[command(
@@ -81,6 +81,63 @@ pub struct DownloadArgs {
     pub wait: u64,
 }
 
+#[derive(Args)]
+pub struct AtArgs {
+    /// Explicit AT serial port used to send AT+ECRST=delay,99
+    #[arg(long)]
+    pub at_port: Option<String>,
+    /// Baud rate for --at-port
+    #[arg(long, default_value_t = 115200)]
+    pub at_baud: u32,
+}
+
+#[derive(Args)]
+pub struct FlashArgs {
+    /// Firmware package, identified by validated contents rather than suffix
+    pub file: PathBuf,
+    #[command(flatten)]
+    pub selection: SelectionArgs,
+}
+
+#[derive(Args)]
+pub struct FlashImageArgs {
+    pub file: PathBuf,
+    /// Acknowledge raw-write risks (required)
+    #[arg(long = "unsafe", required = true)]
+    pub unsafe_ack: bool,
+    #[arg(long, value_enum)]
+    pub image_type: ImageType,
+    #[arg(long, value_enum)]
+    pub storage: Storage,
+    /// Address passed unchanged to the image header
+    #[arg(long)]
+    pub address: String,
+}
+
+#[derive(Args)]
+pub struct EraseArgs {
+    /// Acknowledge raw-erase risks (required)
+    #[arg(long = "unsafe", required = true)]
+    pub unsafe_ack: bool,
+    /// Memory-mapped, 4 KiB-aligned start address (flash starts at 0x00800000)
+    #[arg(long)]
+    pub address: String,
+    #[arg(long)]
+    pub size: String,
+}
+
+#[derive(Args)]
+pub struct DumpArgs {
+    /// Memory-mapped bus address (flash starts at 0x00800000)
+    #[arg(long)]
+    pub address: String,
+    #[arg(long)]
+    pub size: String,
+    /// New output file; an existing file is never overwritten
+    #[arg(short, long)]
+    pub output: PathBuf,
+}
+
 #[derive(Args, Default)]
 pub struct SelectionArgs {
     /// Exact, case-sensitive package entry names (repeat or comma-separated)
@@ -103,63 +160,47 @@ pub enum Commands {
     Inspect { file: PathBuf },
     /// Flash supported package firmware (default: BL/AP/CP/PKGFLX in package order)
     Flash {
-        /// Firmware package, identified by validated contents rather than suffix
-        file: PathBuf,
+        #[command(flatten)]
+        args: FlashArgs,
         #[command(flatten)]
         download: DownloadArgs,
         #[command(flatten)]
-        selection: SelectionArgs,
-        /// Explicit AT serial port used to send AT+ECRST=delay,99
-        #[arg(long)]
-        at_port: Option<String>,
-        /// Baud rate for --at-port
-        #[arg(long, default_value_t = 115200)]
-        at_baud: u32,
+        at: AtArgs,
     },
     /// Write a standalone image using explicit protocol image type and storage
     #[command(after_long_help = RAW_ADDRESS_WARNING)]
     FlashImage {
-        file: PathBuf,
-        /// Acknowledge raw-write risks (required)
-        #[arg(long = "unsafe", required = true)]
-        unsafe_ack: bool,
-        #[arg(long, value_enum)]
-        image_type: ImageType,
-        #[arg(long, value_enum)]
-        storage: Storage,
-        /// Address passed unchanged to the image header; cross-agent mapping unverified
-        #[arg(long)]
-        address: String,
+        #[command(flatten)]
+        args: FlashImageArgs,
         #[command(flatten)]
         download: DownloadArgs,
     },
     /// Erase a raw range with the address passed unchanged
     #[command(after_long_help = RAW_ADDRESS_WARNING)]
     Erase {
-        /// Acknowledge raw-erase risks (required)
-        #[arg(long = "unsafe", required = true)]
-        unsafe_ack: bool,
-        /// Sent unchanged to the erase agent; no host-side address conversion
-        #[arg(long)]
-        address: String,
-        #[arg(long)]
-        size: String,
+        #[command(flatten)]
+        args: EraseArgs,
         #[command(flatten)]
         download: DownloadArgs,
     },
-    /// Dump through the existing memory-read backend; no flash-storage selector
+    /// Dump memory-mapped bytes (flash, RAM) through AgentBoot
     #[command(after_long_help = RAW_ADDRESS_WARNING)]
     Dump {
-        /// Sent unchanged to LPC_READ_MEM; flash mapping remains unverified
-        #[arg(long)]
-        address: String,
-        #[arg(long)]
-        size: String,
-        /// New output file; an existing file is never overwritten
-        #[arg(short, long)]
-        output: PathBuf,
+        #[command(flatten)]
+        args: DumpArgs,
         #[command(flatten)]
         download: DownloadArgs,
+    },
+    /// Load AgentBoot once and run several commands at a prompt
+    #[command(after_long_help = SHELL_HELP)]
+    Shell {
+        #[command(flatten)]
+        download: DownloadArgs,
+        #[command(flatten)]
+        at: AtArgs,
+        /// Read commands from this file instead of the terminal
+        #[arg(long)]
+        script: Option<PathBuf>,
     },
     /// Capture or replay EigenComm UniLog records
     Unilog {
@@ -217,9 +258,44 @@ pub enum Commands {
     },
 }
 
+pub const SHELL_HELP: &str = "Each line takes the same syntax as the one-shot command, without the port and AgentBoot options: flash, flash-image, erase, dump, inspect. Raw writes and erases still need --unsafe. `help` lists commands; `exit`, Ctrl-D or Ctrl-C leaves AgentBoot and boots the normal firmware. A failed command reports its error and keeps AgentBoot running. With --script or piped input, the shell stops at the first failure.";
+
+/// One line typed into `ectool shell`.
+#[derive(Parser)]
+#[command(
+    name = "ectool>",
+    about = "Commands run on the loaded AgentBoot",
+    no_binary_name = true,
+    disable_version_flag = true
+)]
+pub struct ShellLine {
+    #[command(subcommand)]
+    pub command: ShellCommand,
+}
+
+#[derive(Subcommand)]
+pub enum ShellCommand {
+    /// Validate a package and list every entry, including metadata
+    Inspect { file: PathBuf },
+    /// Flash supported package firmware
+    Flash(FlashArgs),
+    /// Write a standalone image using explicit protocol image type and storage
+    #[command(after_long_help = RAW_ADDRESS_WARNING)]
+    FlashImage(FlashImageArgs),
+    /// Erase a raw range with the address passed unchanged
+    #[command(after_long_help = RAW_ADDRESS_WARNING)]
+    Erase(EraseArgs),
+    /// Dump memory-mapped bytes (flash, RAM) through AgentBoot
+    #[command(after_long_help = RAW_ADDRESS_WARNING)]
+    Dump(DumpArgs),
+    /// Leave AgentBoot and boot the normal firmware
+    #[command(alias = "quit")]
+    Exit,
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Commands};
+    use super::{Cli, Commands, ShellCommand, ShellLine};
     use clap::{CommandFactory, Parser};
     use ectool::unilog::ComdbVersionCheck;
 
@@ -234,7 +310,8 @@ mod tests {
         for name in ["inspect", "flash-image", "dump", "erase", "unilog"] {
             assert!(names.contains(&name));
         }
-        for name in ["read", "at", "unsafe"] {
+        assert!(names.contains(&"shell"));
+        for name in ["read", "at", "unsafe", "quit-agent"] {
             assert!(!names.contains(&name));
         }
         assert!(!names.contains(&"unpack"));
@@ -299,7 +376,8 @@ mod tests {
             "2,3",
         ])
         .unwrap();
-        if let Commands::Flash { selection, .. } = cli.command {
+        if let Commands::Flash { args, .. } = cli.command {
+            let selection = args.selection;
             assert_eq!(selection.entry, ["ap", "cp", "updater"]);
             assert_eq!(selection.entry_index, [2, 3]);
         } else {
@@ -438,5 +516,91 @@ mod tests {
         assert!(Cli::try_parse_from(["ectool", "unilog", "--raw"]).is_err());
         assert!(Cli::try_parse_from(["ectool", "unilog", "--port", "serial", "--raw"]).is_ok());
         assert!(Cli::try_parse_from(["ectool", "unilog", "--decode", "capture", "--raw"]).is_ok());
+    }
+
+    #[test]
+    fn shell_lines_reuse_command_syntax_and_still_require_unsafe() {
+        let parse = |line: &[&str]| ShellLine::try_parse_from(line);
+        assert!(parse(&["erase", "--address", "0x800000", "--size", "0x1000"]).is_err());
+        assert!(matches!(
+            parse(&[
+                "erase",
+                "--unsafe",
+                "--address",
+                "0x800000",
+                "--size",
+                "0x1000"
+            ])
+            .unwrap()
+            .command,
+            ShellCommand::Erase(_)
+        ));
+        assert!(parse(&[
+            "flash-image",
+            "a.bin",
+            "--image-type",
+            "ap",
+            "--storage",
+            "ap-flash",
+            "--address",
+            "0"
+        ])
+        .is_err());
+        assert!(parse(&["dump", "--address", "0", "--size", "1", "-o", "x"]).is_ok());
+        assert!(parse(&["flash", "pkg", "--class", "ap"]).is_ok());
+        // Port and AgentBoot options belong to the shell, not to its lines.
+        assert!(parse(&[
+            "dump",
+            "--address",
+            "0",
+            "--size",
+            "1",
+            "-o",
+            "x",
+            "--port",
+            "p"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "erase",
+            "--unsafe",
+            "--address",
+            "0",
+            "--size",
+            "1",
+            "--agentboot",
+            "a"
+        ])
+        .is_err());
+        for exit in ["exit", "quit"] {
+            assert!(matches!(
+                parse(&[exit]).unwrap().command,
+                ShellCommand::Exit
+            ));
+        }
+    }
+
+    #[test]
+    fn one_shot_commands_have_no_keep_or_reuse_agent_flags() {
+        for flag in ["--keep-agent", "--reuse-agent"] {
+            assert!(Cli::try_parse_from([
+                "ectool",
+                "dump",
+                "--address",
+                "0",
+                "--size",
+                "1",
+                "-o",
+                "x",
+                "--agentboot",
+                "a",
+                flag
+            ])
+            .is_err());
+        }
+        assert!(
+            Cli::try_parse_from(["ectool", "shell", "--agentboot", "a", "--script", "s"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["ectool", "shell"]).is_err());
     }
 }

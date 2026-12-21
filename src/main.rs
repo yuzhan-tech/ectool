@@ -3,7 +3,8 @@ mod cli;
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use cli::{
-    Cli, Commands, DownloadArgs, FirmwareClass, SelectionArgs, Transport, RAW_ADDRESS_WARNING,
+    AtArgs, Cli, Commands, DownloadArgs, DumpArgs, EraseArgs, FirmwareClass, FlashArgs,
+    FlashImageArgs, SelectionArgs, ShellCommand, ShellLine, Transport, RAW_ADDRESS_WARNING,
 };
 use dialoguer::{theme::ColorfulTheme, Confirm, MultiSelect};
 use ectool::{
@@ -15,7 +16,7 @@ use ectool::{
 use indicatif::{ProgressBar, ProgressStyle};
 use std::fs;
 use std::io::{IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 fn parse_u32(value: &str, label: &str) -> Result<u32> {
@@ -112,10 +113,11 @@ fn start_session(
             resolve(PortType::Uart)?;
         }
     }
-    let agent = fs::read(&args.agentboot)
-        .with_context(|| format!("Failed to read agentboot {}", args.agentboot.display()))?;
+    let agentboot = args.agentboot.as_path();
+    let agent = fs::read(agentboot)
+        .with_context(|| format!("Failed to read agentboot {}", agentboot.display()))?;
     if agent.is_empty() {
-        bail!("agentboot {} is empty", args.agentboot.display());
+        bail!("agentboot {} is empty", agentboot.display());
     }
 
     let download_port = prepare_download_port(args, at_port)?;
@@ -134,7 +136,7 @@ fn start_session(
     let port = open_port(&download_port.name, port_type)?;
     log::info!(
         "Loading agentboot {} at {} baud",
-        args.agentboot.display(),
+        agentboot.display(),
         resolved.agent_baud
     );
     FlashSession::start(
@@ -346,54 +348,6 @@ fn progress_bar(total: u64, label: &str) -> ProgressBar {
     progress
 }
 
-fn flash_package(
-    file: &Path,
-    args: &DownloadArgs,
-    at_port: Option<(&str, u32)>,
-    selection_args: &SelectionArgs,
-) -> Result<()> {
-    let package = load_package(file)?;
-    report_unsupported(&package);
-    let selection = if selection_args.interactive {
-        interactive_selection(&package)?
-    } else {
-        package_selection(selection_args)
-    };
-    let plan = plan_selected_binpkg_images(&package, &selection)?;
-    print_plan(&plan);
-    if selection_args.interactive
-        && !Confirm::with_theme(&ColorfulTheme::default())
-            .with_prompt("Flash exactly this plan?")
-            .default(false)
-            .interact()?
-    {
-        bail!("Flash cancelled before opening the download port");
-    }
-    log::info!("Package product: {}", package.product_name);
-    let mut session = start_session(args, at_port, Some(&package))?;
-
-    for image in &plan {
-        let data = image
-            .entry
-            .data
-            .as_deref()
-            .expect("the package planner validates retained entry data");
-        let progress = progress_bar(data.len() as u64, image.target.tag);
-        let mut update = |completed, _total| progress.set_position(completed);
-        if let Err(error) = session.flash_image(image.target, data, Some(&mut update)) {
-            progress.abandon_with_message(format!("{} FAILED", image.target.tag));
-            return Err(error).with_context(|| format!("Failed to flash {}", image.entry.name));
-        }
-        progress.finish_with_message(format!("{} done", image.target.tag));
-    }
-
-    session
-        .finish_reset()
-        .context("Images were written, but the final device reset failed")?;
-    log::info!("Flash complete: {} image(s)", plan.len());
-    Ok(())
-}
-
 fn validate_range(address: u32, size: u32) -> Result<()> {
     if size == 0 {
         bail!("size must be greater than zero");
@@ -404,106 +358,367 @@ fn validate_range(address: u32, size: u32) -> Result<()> {
     Ok(())
 }
 
-fn flash_image(
-    file: &Path,
-    address: &str,
-    image_type: ectool::ImageKind,
-    storage: FlashStorage,
-    args: &DownloadArgs,
-) -> Result<()> {
-    let address = parse_u32(address, "address")?;
-    let data = fs::read(file).with_context(|| format!("Failed to read {}", file.display()))?;
+/// A command validated on the host, ready to run on an AgentBoot session.
+enum Job {
+    Flash {
+        package: BinpkgResult,
+        selection: EntrySelection,
+    },
+    Image {
+        data: Vec<u8>,
+        label: String,
+        image_type: ectool::ImageKind,
+        storage: FlashStorage,
+        address: u32,
+    },
+    Erase {
+        address: u32,
+        size: u32,
+    },
+    Dump {
+        address: u32,
+        size: u32,
+        output: PathBuf,
+    },
+}
+
+impl Job {
+    fn done_message(&self) -> &'static str {
+        match self {
+            Job::Flash { .. } => "Images were written",
+            Job::Image { .. } => "Image was written",
+            Job::Erase { .. } => "Erase completed",
+            Job::Dump { .. } => "Read completed",
+        }
+    }
+}
+
+/// The device work succeeded but the dump file could not be written.
+#[derive(Debug)]
+struct HostOutputError;
+impl std::fmt::Display for HostOutputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("read succeeded, but writing the output failed")
+    }
+}
+impl std::error::Error for HostOutputError {}
+
+fn prepare_flash(args: &FlashArgs) -> Result<Job> {
+    let package = load_package(&args.file)?;
+    report_unsupported(&package);
+    let selection = if args.selection.interactive {
+        interactive_selection(&package)?
+    } else {
+        package_selection(&args.selection)
+    };
+    let plan = plan_selected_binpkg_images(&package, &selection)?;
+    print_plan(&plan);
+    if args.selection.interactive
+        && !Confirm::with_theme(&ColorfulTheme::default())
+            .with_prompt("Flash exactly this plan?")
+            .default(false)
+            .interact()?
+    {
+        bail!("Flash cancelled before any device I/O");
+    }
+    log::info!("Package product: {}", package.product_name);
+    Ok(Job::Flash { package, selection })
+}
+
+fn prepare_image(args: &FlashImageArgs) -> Result<Job> {
+    let address = parse_u32(&args.address, "address")?;
+    let data =
+        fs::read(&args.file).with_context(|| format!("Failed to read {}", args.file.display()))?;
     let size = u32::try_from(data.len()).context("image is too large")?;
     validate_range(address, size)?;
-    eprintln!("{RAW_ADDRESS_WARNING}");
-    let label = file.display().to_string();
+    let label = args.file.display().to_string();
+    let image_type: ectool::ImageKind = args.image_type.into();
+    let storage: FlashStorage = args.storage.into();
     eprintln!(
         "Raw write: {label}, {image_type:?}, {}, address 0x{address:08X} (unchanged), {size} bytes",
         storage_name(storage)
     );
-    let mut session = start_session(args, None, None)?;
-    let progress = progress_bar(size as u64, &label);
-    let mut update = |completed, _total| progress.set_position(completed);
-    if let Err(error) = session.flash_image(
-        ImageTarget {
-            image_type,
-            storage,
-            address,
-            tag: &label,
-        },
-        &data,
-        Some(&mut update),
-    ) {
-        progress.abandon_with_message("image FAILED");
-        return Err(error);
-    }
-    progress.finish_with_message("image done");
-    session
-        .finish_reset()
-        .context("Image was written, but the final device reset failed")
+    Ok(Job::Image {
+        data,
+        label,
+        image_type,
+        storage,
+        address,
+    })
 }
 
-fn erase(address: &str, size: &str, args: &DownloadArgs) -> Result<()> {
-    let address = parse_u32(address, "address")?;
-    let size = parse_u32(size, "size")?;
+fn prepare_erase(args: &EraseArgs) -> Result<Job> {
+    let address = parse_u32(&args.address, "address")?;
+    let size = parse_u32(&args.size, "size")?;
     validate_range(address, size)?;
-    eprintln!("{RAW_ADDRESS_WARNING}");
-    let mut session = start_session(args, None, None)?;
-    let progress = progress_bar(size as u64, "erase range");
-    let mut update = |completed, _total| progress.set_position(completed);
-    if let Err(error) = session.erase_with_progress(address, size, Some(&mut update)) {
-        progress.abandon_with_message("erase range FAILED");
-        return Err(error);
-    }
-    progress.finish_with_message("erase range done");
-    session
-        .finish_reset()
-        .context("Erase completed, but the final device reset failed")
+    Ok(Job::Erase { address, size })
 }
 
-fn dump(address: &str, size: &str, output: &Path, args: &DownloadArgs) -> Result<()> {
-    let address = parse_u32(address, "address")?;
-    let size = parse_u32(size, "size")?;
+fn prepare_dump(args: &DumpArgs) -> Result<Job> {
+    let address = parse_u32(&args.address, "address")?;
+    let size = parse_u32(&args.size, "size")?;
     validate_range(address, size)?;
-    if output
+    if args
+        .output
         .try_exists()
-        .with_context(|| format!("Failed to check {}", output.display()))?
+        .with_context(|| format!("Failed to check {}", args.output.display()))?
     {
         bail!(
             "Output {} already exists; choose a new file",
-            output.display()
+            args.output.display()
         );
     }
-    eprintln!("{RAW_ADDRESS_WARNING}");
-    let mut session = start_session(args, None, None)?;
-    let data = session.read(address, size)?;
-    let write_result = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(output)
-            .with_context(|| {
-                format!(
-                    "Failed to create {} (existing files are not overwritten)",
-                    output.display()
-                )
-            })?;
-        file.write_all(&data)
-            .with_context(|| format!("Failed to write {}", output.display()))
-    })();
-    if let Err(write_error) = write_result {
-        return match session.finish_reset() {
-            Ok(()) => Err(write_error).context("Read succeeded, but writing the output failed"),
-            Err(reset_error) => Err(write_error).context(format!(
-                "Read succeeded, but writing the output failed; the recovery device reset also failed: {reset_error:#}"
-            )),
-        };
+    Ok(Job::Dump {
+        address,
+        size,
+        output: args.output.clone(),
+    })
+}
+
+fn run_job(session: &mut FlashSession, job: &Job) -> Result<()> {
+    match job {
+        Job::Flash { package, selection } => {
+            let plan = plan_selected_binpkg_images(package, selection)?;
+            for image in &plan {
+                let data = image
+                    .entry
+                    .data
+                    .as_deref()
+                    .expect("the package planner validates retained entry data");
+                let progress = progress_bar(data.len() as u64, image.target.tag);
+                let mut update = |completed, _total| progress.set_position(completed);
+                if let Err(error) = session.flash_image(image.target, data, Some(&mut update)) {
+                    progress.abandon_with_message(format!("{} FAILED", image.target.tag));
+                    return Err(error)
+                        .with_context(|| format!("Failed to flash {}", image.entry.name));
+                }
+                progress.finish_with_message(format!("{} done", image.target.tag));
+            }
+            log::info!("Flash complete: {} image(s)", plan.len());
+        }
+        Job::Image {
+            data,
+            label,
+            image_type,
+            storage,
+            address,
+        } => {
+            let progress = progress_bar(data.len() as u64, label);
+            let mut update = |completed, _total| progress.set_position(completed);
+            if let Err(error) = session.flash_image(
+                ImageTarget {
+                    image_type: *image_type,
+                    storage: *storage,
+                    address: *address,
+                    tag: label,
+                },
+                data,
+                Some(&mut update),
+            ) {
+                progress.abandon_with_message("image FAILED");
+                return Err(error);
+            }
+            progress.finish_with_message("image done");
+        }
+        Job::Erase { address, size } => {
+            let progress = progress_bar(*size as u64, "erase range");
+            let mut update = |completed, _total| progress.set_position(completed);
+            if let Err(error) = session.erase_with_progress(*address, *size, Some(&mut update)) {
+                progress.abandon_with_message("erase range FAILED");
+                return Err(error);
+            }
+            progress.finish_with_message("erase range done");
+        }
+        Job::Dump {
+            address,
+            size,
+            output,
+        } => {
+            let data = session.read(*address, *size)?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(output)
+                .and_then(|mut file| file.write_all(&data).map(|()| file))
+                .with_context(|| {
+                    format!(
+                        "Failed to write {} (existing files are not overwritten)",
+                        output.display()
+                    )
+                })
+                .context(HostOutputError)?;
+            file.flush().context(HostOutputError)?;
+            log::info!("Wrote {} bytes to {}", size, output.display());
+        }
+    }
+    Ok(())
+}
+
+fn at_port(at: &AtArgs) -> Option<(&str, u32)> {
+    at.at_port.as_deref().map(|port| (port, at.at_baud))
+}
+
+/// Run one command in its own AgentBoot session and reboot afterwards.
+fn one_shot(job: Job, download: &DownloadArgs, at: Option<&AtArgs>) -> Result<()> {
+    if !matches!(job, Job::Flash { .. }) {
+        eprintln!("{RAW_ADDRESS_WARNING}");
+    }
+    let package = match &job {
+        Job::Flash { package, .. } => Some(package),
+        _ => None,
+    };
+    let mut session = start_session(download, at.and_then(at_port), package)?;
+    if let Err(error) = run_job(&mut session, &job) {
+        // Failed reads and erases already attempted a recovery reset, and a
+        // failed image write is left alone. A dump whose device read
+        // succeeded still needs its final reset.
+        if error.downcast_ref::<HostOutputError>().is_some() {
+            if let Err(reset_error) = session.finish_reset() {
+                return Err(error).context(format!(
+                    "the recovery device reset also failed: {reset_error:#}"
+                ));
+            }
+        }
+        return Err(error);
     }
     session
         .finish_reset()
-        .context("Read completed, but the final device reset failed")?;
-    log::info!("Wrote {} bytes to {}", size, output.display());
-    Ok(())
+        .with_context(|| format!("{}, but the final device reset failed", job.done_message()))
+}
+
+enum LineSource {
+    Editor(rustyline::DefaultEditor),
+    Reader(Box<dyn std::io::BufRead>),
+}
+
+impl LineSource {
+    /// Next line, or None at end of input, Ctrl-D or Ctrl-C.
+    fn next_line(&mut self) -> Result<Option<String>> {
+        match self {
+            LineSource::Editor(editor) => match editor.readline("ectool> ") {
+                Ok(line) => {
+                    let _ = editor.add_history_entry(line.as_str());
+                    Ok(Some(line))
+                }
+                Err(
+                    rustyline::error::ReadlineError::Eof
+                    | rustyline::error::ReadlineError::Interrupted,
+                ) => Ok(None),
+                Err(error) => Err(error).context("failed to read a shell line"),
+            },
+            LineSource::Reader(reader) => {
+                let mut line = String::new();
+                if reader
+                    .read_line(&mut line)
+                    .context("failed to read a shell line")?
+                    == 0
+                {
+                    return Ok(None);
+                }
+                Ok(Some(line))
+            }
+        }
+    }
+}
+
+/// Parse and run one shell line. Ok(false) means the user asked to exit.
+fn run_shell_line(session: &mut FlashSession, words: &[String]) -> Result<bool> {
+    let line = match ShellLine::try_parse_from(words) {
+        Ok(line) => line,
+        Err(error) => {
+            use clap::error::ErrorKind;
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) {
+                let _ = error.print();
+                return Ok(true);
+            }
+            let message = error.render().to_string();
+            bail!(
+                "{}",
+                message
+                    .strip_prefix("error: ")
+                    .unwrap_or(&message)
+                    .trim_end()
+            );
+        }
+    };
+    let job = match line.command {
+        ShellCommand::Exit => return Ok(false),
+        ShellCommand::Inspect { file } => {
+            inspect_package(&load_package(&file)?);
+            return Ok(true);
+        }
+        ShellCommand::Flash(args) => prepare_flash(&args)?,
+        ShellCommand::FlashImage(args) => prepare_image(&args)?,
+        ShellCommand::Erase(args) => prepare_erase(&args)?,
+        ShellCommand::Dump(args) => prepare_dump(&args)?,
+    };
+    run_job(session, &job)?;
+    Ok(true)
+}
+
+/// Load AgentBoot once, run commands from a prompt, stdin or a script, then
+/// boot the normal firmware.
+fn shell(download: &DownloadArgs, at: &AtArgs, script: Option<&Path>) -> Result<()> {
+    let mut source = match script {
+        Some(path) => LineSource::Reader(Box::new(std::io::BufReader::new(
+            fs::File::open(path).with_context(|| format!("Failed to open {}", path.display()))?,
+        ))),
+        None if std::io::stdin().is_terminal() => LineSource::Editor(
+            rustyline::DefaultEditor::new().context("failed to start the line editor")?,
+        ),
+        None => LineSource::Reader(Box::new(std::io::BufReader::new(std::io::stdin()))),
+    };
+    let interactive = matches!(source, LineSource::Editor(_));
+
+    eprintln!("{RAW_ADDRESS_WARNING}");
+    let mut session = start_session(download, at_port(at), None)?;
+    session.set_recovery_reset(false);
+    if interactive {
+        eprintln!("AgentBoot is running. Type `help` for commands; `exit` or Ctrl-D boots the normal firmware.");
+    }
+
+    let mut line_number = 0;
+    let outcome = loop {
+        let line = match source.next_line() {
+            Ok(Some(line)) => line,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error),
+        };
+        line_number += 1;
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let result = match shlex::split(line) {
+            Some(words) => run_shell_line(&mut session, &words),
+            None => Err(anyhow::anyhow!("unbalanced quotes")),
+        };
+        match result {
+            Ok(true) => {}
+            Ok(false) => break Ok(()),
+            Err(error) => {
+                if !session.is_responsive() {
+                    return Err(error).context(
+                        "AgentBoot stopped answering; leaving the shell without booting the firmware",
+                    );
+                }
+                if !interactive {
+                    break Err(error)
+                        .with_context(|| format!("shell stopped at line {line_number}"));
+                }
+                eprintln!("error: {error:#}");
+            }
+        }
+    };
+
+    eprintln!("Leaving AgentBoot; booting the normal firmware.");
+    let reset = session
+        .finish_reset()
+        .context("failed to boot the normal firmware");
+    outcome.and(reset)
 }
 
 fn main() -> Result<()> {
@@ -520,44 +735,17 @@ fn main() -> Result<()> {
             inspect_package(&package);
             Ok(())
         }
-        Commands::Flash {
-            file,
+        Commands::Flash { args, download, at } => {
+            one_shot(prepare_flash(&args)?, &download, Some(&at))
+        }
+        Commands::FlashImage { args, download } => one_shot(prepare_image(&args)?, &download, None),
+        Commands::Erase { args, download } => one_shot(prepare_erase(&args)?, &download, None),
+        Commands::Dump { args, download } => one_shot(prepare_dump(&args)?, &download, None),
+        Commands::Shell {
             download,
-            at_port,
-            at_baud,
-            selection,
-        } => flash_package(
-            &file,
-            &download,
-            at_port.as_deref().map(|port| (port, at_baud)),
-            &selection,
-        ),
-        Commands::FlashImage {
-            file,
-            address,
-            image_type,
-            storage,
-            download,
-            unsafe_ack: _,
-        } => flash_image(
-            &file,
-            &address,
-            image_type.into(),
-            storage.into(),
-            &download,
-        ),
-        Commands::Erase {
-            unsafe_ack: _,
-            address,
-            size,
-            download,
-        } => erase(&address, &size, &download),
-        Commands::Dump {
-            address,
-            size,
-            output,
-            download,
-        } => dump(&address, &size, &output, &download),
+            at,
+            script,
+        } => shell(&download, &at, script.as_deref()),
         Commands::Unilog {
             port,
             baud,
