@@ -81,7 +81,7 @@ fn prepare_download_port(
         }
     }
 
-    wait_for_download_port(&args.port, Duration::from_secs(args.wait))
+    wait_for_download_port(&args.port, Duration::from_secs(args.timeout))
 }
 
 fn start_session(

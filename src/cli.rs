@@ -76,9 +76,9 @@ pub struct DownloadArgs {
     /// Baud rate requested when starting agentboot
     #[arg(long)]
     pub agent_baud: Option<u32>,
-    /// Seconds to poll OS download-port enumeration (not BootROM readiness)
+    /// Seconds to wait for the download port to appear (not BootROM readiness)
     #[arg(long, default_value_t = 120)]
-    pub wait: u64,
+    pub timeout: u64,
 }
 
 #[derive(Args)]
