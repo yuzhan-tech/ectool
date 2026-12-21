@@ -8,15 +8,12 @@ pub const ENTER_DOWNLOAD_COMMAND: &[u8] = b"AT+ECRST=delay,99\r\n";
 /// The AT port is deliberately never auto-detected. Callers must supply the
 /// exact port that should receive the command.
 pub fn enter_download_mode(port_name: &str, baud: u32) -> Result<()> {
-    let mut port = serialport::new(port_name, baud)
-        .timeout(Duration::from_millis(800))
-        .open()
+    use crate::transport::{CancellationToken, Connector, SerialConnector};
+    let mut connector = SerialConnector::new(port_name, baud, Duration::from_millis(800));
+    let mut port = connector
+        .connect(&CancellationToken::new())
         .with_context(|| format!("Failed to open AT port {port_name}"))?;
-
-    port.write_all(ENTER_DOWNLOAD_COMMAND)
-        .with_context(|| format!("Failed to send AT+ECRST on {port_name}"))?;
-    port.flush()
-        .with_context(|| format!("Failed to flush AT port {port_name}"))?;
+    enter_download_mode_with_transport(port.as_mut())?;
 
     log::info!(
         "Sent {} on {}",
@@ -24,6 +21,85 @@ pub fn enter_download_mode(port_name: &str, baud: u32) -> Result<()> {
         port_name
     );
     Ok(())
+}
+
+/// Send the existing download-entry command through caller-owned bounded I/O.
+/// The caller arranges connection, timeouts and any expected device disappearance.
+pub fn enter_download_mode_with_transport(
+    port: &mut dyn crate::transport::Transport,
+) -> Result<()> {
+    port.write_all(ENTER_DOWNLOAD_COMMAND)
+        .context("write download command")?;
+    port.flush().context("flush download command")
+}
+
+/// Execute one line and return the response through a complete terminal
+/// OK/ERROR/+CME ERROR/+CMS ERROR line. A remote ERROR is a received response,
+/// not a transport failure. Returns all bytes consumed, including any suffix in
+/// the final read. Sets bounded I/O timeouts; the caller owns the stream.
+pub fn transact(
+    port: &mut dyn crate::transport::Transport,
+    command: &str,
+    timeout: Duration,
+    cancel: &crate::transport::CancellationToken,
+) -> Result<Vec<u8>> {
+    use std::{io, time::Instant};
+    anyhow::ensure!(
+        !command.is_empty() && !command.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')),
+        "command must be one nonempty line"
+    );
+    anyhow::ensure!(!timeout.is_zero(), "timeout must be positive");
+    anyhow::ensure!(!cancel.is_cancelled(), "AT transaction cancelled");
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .context("timeout too large")?;
+    port.set_timeout(timeout.min(Duration::from_millis(100)))?;
+    port.write_all(format!("{command}\r\n").as_bytes())
+        .context("write AT command")?;
+    port.flush().context("flush AT command")?;
+    let mut response = Vec::new();
+    let mut buf = [0; 1024];
+    loop {
+        anyhow::ensure!(!cancel.is_cancelled(), "AT transaction cancelled");
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!remaining.is_zero(), "AT response timed out");
+        port.set_timeout(remaining.min(Duration::from_millis(100)))?;
+        match port.read(&mut buf) {
+            Ok(0) => anyhow::bail!("AT transport closed before terminal response"),
+            Ok(n) => {
+                response.extend_from_slice(&buf[..n]);
+                anyhow::ensure!(response.len() <= 65536, "AT response exceeds 64 KiB");
+                let mut start = 0;
+                for (i, &byte) in response.iter().enumerate() {
+                    if byte != b'\n' {
+                        continue;
+                    }
+                    let line = response[start..i]
+                        .strip_suffix(b"\r")
+                        .unwrap_or(&response[start..i]);
+                    if line == b"OK"
+                        || line == b"ERROR"
+                        || line.starts_with(b"+CME ERROR:")
+                        || line.starts_with(b"+CMS ERROR:")
+                    {
+                        return Ok(response);
+                    }
+                    start = i + 1;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e).context("read AT response"),
+        }
+    }
 }
 
 #[cfg(test)]

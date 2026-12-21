@@ -45,6 +45,7 @@
 pub mod flash;
 pub mod package;
 pub mod serial;
+pub mod transport;
 #[cfg(feature = "unilog")]
 pub mod unilog;
 pub mod util;
@@ -62,3 +63,5 @@ pub use serial::detect::{
     find_download_port_now, wait_for_download_port, DownloadPort, DOWNLOAD_PID, DOWNLOAD_VID,
 };
 pub use serial::port::{open_port, PortType};
+
+pub use transport::{CancellationToken, Connector, SerialConnector, Transport};

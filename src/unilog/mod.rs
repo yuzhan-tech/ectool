@@ -4,6 +4,7 @@ pub mod decode;
 pub mod filter;
 pub mod output;
 
+use crate::transport::{CancellationToken, Connector, SerialConnector, Transport};
 use anyhow::{bail, Context, Result};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -60,6 +61,51 @@ pub struct UnilogArgs {
     pub out: Option<PathBuf>,
     pub append: bool,
     pub comdb_version_check: ComdbVersionCheck,
+}
+
+/// Live capture settings independent of device discovery, serial baud or replay.
+/// Rendered records go to stdout; `out` optionally preserves the binary input.
+#[derive(Default)]
+pub struct CaptureOptions {
+    pub comdb: Option<PathBuf>,
+    pub raw: bool,
+    pub phy: bool,
+    pub owner: Vec<String>,
+    pub module: Vec<String>,
+    pub sub: Vec<String>,
+    pub level: Vec<String>,
+    pub out: Option<PathBuf>,
+    pub append: bool,
+    pub comdb_version_check: ComdbVersionCheck,
+}
+
+/// Capture from a caller-supplied connector. No serial enumeration, firmware
+/// profiles or discovery is performed here. Connector errors propagate. The
+/// cancellation token stops capture normally between bounded I/O operations.
+pub fn run_with_connector(
+    options: CaptureOptions,
+    connector: &mut dyn Connector,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    run_inner(
+        UnilogArgs {
+            port: None,
+            baud: 0,
+            file: None,
+            comdb: options.comdb,
+            raw: options.raw,
+            phy: options.phy,
+            owner: options.owner,
+            module: options.module,
+            sub: options.sub,
+            level: options.level,
+            out: options.out,
+            append: options.append,
+            comdb_version_check: options.comdb_version_check,
+        },
+        connector,
+        cancel,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +218,11 @@ fn validate_version_check_context(
     Ok(())
 }
 
+struct ProbeControl<'a> {
+    policy: ComdbVersionCheck,
+    cancel: &'a CancellationToken,
+}
+
 /// Probe the device's UniLog DB version with `at^logversion`.
 ///
 /// The reply (when it comes) is a UniLog record `"LOGVERSION : <hex>"` emitted by
@@ -184,14 +235,15 @@ fn validate_version_check_context(
 /// Their terminal output is deferred until after the probe so an existing log
 /// backlog cannot consume the version-check deadline through stdout writes.
 fn verify_device_log_version(
-    serial: &mut dyn serialport::SerialPort,
+    serial: &mut dyn Transport,
     db: &comdb::Comdb,
     capture: &mut capture::EpatStreamDecoder,
     out_file: &mut Option<File>,
     show_phy: bool,
     filters: &filter::Filters,
-    policy: ComdbVersionCheck,
+    control: ProbeControl<'_>,
 ) -> Result<()> {
+    let ProbeControl { policy, cancel } = control;
     let Some(expected) = db.db_version() else {
         return handle_version_check_issue(
             policy,
@@ -206,6 +258,15 @@ fn verify_device_log_version(
     let mut deferred_lines = Vec::new();
 
     while Instant::now() < deadline {
+        if cancel.is_cancelled() {
+            print_deferred_lines(&mut deferred_lines);
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        serial.set_timeout(remaining.min(Duration::from_millis(100)))?;
         let now = Instant::now();
         if now >= next_attempt {
             let send_result = serial
@@ -214,7 +275,7 @@ fn verify_device_log_version(
                 .and_then(|()| serial.flush().context("flush logversion command"));
             if let Err(error) = send_result {
                 print_deferred_lines(&mut deferred_lines);
-                return Err(error);
+                return handle_version_check_issue(policy, error);
             }
             attempts += 1;
             next_attempt = now + LOG_VERSION_RETRY_INTERVAL;
@@ -234,17 +295,13 @@ fn verify_device_log_version(
                 }
 
                 let records = capture.feed(chunk);
+                let mut reported_version = None;
                 for rec in &records {
                     let line = decode::decode(rec, db);
                     if let Some(version) = extract_log_version(&line.body) {
-                        // Show the device's LOGVERSION response like any record,
-                        // then compare quietly — only a mismatch is worth a log.
+                        reported_version = Some(version);
                         deferred_lines.push(output::render_decoded(&line));
-                        print_deferred_lines(&mut deferred_lines);
-                        return match validate_log_version(&version, db) {
-                            Ok(()) => Ok(()),
-                            Err(error) => handle_version_check_issue(policy, error),
-                        };
+                        continue;
                     }
                     if hide_unmapped_phy(rec, &line, show_phy) {
                         continue;
@@ -254,9 +311,31 @@ fn verify_device_log_version(
                     }
                     deferred_lines.push(output::render_decoded(&line));
                 }
+                if let Some(version) = reported_version {
+                    print_deferred_lines(&mut deferred_lines);
+                    return match validate_log_version(&version, db) {
+                        Ok(()) => Ok(()),
+                        Err(error) => handle_version_check_issue(policy, error),
+                    };
+                }
             }
-            Ok(_) => {}
-            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "transport closed during version check",
+                )
+                .into())
+            }
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(1))
+            }
             Err(e) => {
                 print_deferred_lines(&mut deferred_lines);
                 return Err(e).context("read at^logversion response");
@@ -301,9 +380,32 @@ fn validate_live_baud(baud: u32) -> Result<()> {
 /// Entrypoint for the `unilog` subcommand. Captures the UniLog binary stream
 /// from the device and prints decoded log records.
 pub fn run(args: UnilogArgs) -> Result<()> {
+    if args.file.is_none() {
+        validate_live_baud(args.baud)?;
+        anyhow::ensure!(
+            args.port.is_some(),
+            "live UniLog capture requires --port <PORT>"
+        );
+    }
+    let mut connector = SerialConnector::new(
+        args.port.clone().unwrap_or_default(),
+        args.baud,
+        Duration::from_millis(100),
+    );
+    run_inner(args, &mut connector, &CancellationToken::new())
+}
+
+fn run_inner(
+    args: UnilogArgs,
+    connector: &mut dyn Connector,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
     let UnilogArgs {
-        port,
-        baud,
+        port: _,
+        baud: _,
         comdb,
         raw,
         phy,
@@ -335,8 +437,6 @@ pub fn run(args: UnilogArgs) -> Result<()> {
         return replay_from_file(&path, db.as_ref(), raw_mode, show_phy, &filters);
     }
 
-    validate_live_baud(baud)?;
-
     // Note up front (with the other startup logs) rather than mid-stream, so the
     // record output stays clean. Only relevant in decoded mode — raw mode shows
     // PHY records.
@@ -349,12 +449,15 @@ pub fn run(args: UnilogArgs) -> Result<()> {
         None => None,
     };
 
-    let mut port_name =
-        port.ok_or_else(|| anyhow::anyhow!("live UniLog capture requires --port <PORT>"))?;
-
-    let mut serial = open_unilog_port(&port_name, baud)?;
-    log::info!("Open {} at {} baud", port_name, baud);
-
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    let mut serial = match connector.connect(cancel) {
+        Ok(stream) => stream,
+        Err(_) if cancel.is_cancelled() => return Ok(()),
+        Err(error) => return Err(error).context("open capture transport"),
+    };
+    serial.set_timeout(Duration::from_millis(100))?;
     let mut buf = [0u8; READ_BUF_SIZE];
     let mut capture = capture::EpatStreamDecoder::default();
     if comdb_version_check.enabled() {
@@ -366,14 +469,30 @@ pub fn run(args: UnilogArgs) -> Result<()> {
                 &mut out_file,
                 show_phy,
                 &filters,
-                comdb_version_check,
+                ProbeControl {
+                    policy: comdb_version_check,
+                    cancel,
+                },
             )?;
         }
     }
 
     loop {
-        match serial.read(&mut buf) {
-            Ok(n) if n > 0 => {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        let received = serial.read(&mut buf).and_then(|n| {
+            if n == 0 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "transport closed",
+                ))
+            } else {
+                Ok(n)
+            }
+        });
+        match received {
+            Ok(n) => {
                 let chunk = &buf[..n];
                 if let Some(f) = out_file.as_mut() {
                     f.write_all(chunk).context("write --out file")?;
@@ -396,18 +515,29 @@ pub fn run(args: UnilogArgs) -> Result<()> {
                     }
                 }
             }
-            Ok(_) => {}
-            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(1))
+            }
             Err(e) => {
-                log::warn!(
-                    "UniLog port read error on {}: {}. Waiting for reconnect...",
-                    port_name,
-                    e
-                );
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                log::warn!("UniLog transport read error: {e}. Reconnecting...");
                 capture = capture::EpatStreamDecoder::default();
-                let reopened = wait_open_unilog_port(&port_name, baud)?;
-                port_name = reopened.0;
-                serial = reopened.1;
+                drop(serial);
+                serial = match connector.reconnect(cancel) {
+                    Ok(stream) => stream,
+                    Err(_) if cancel.is_cancelled() => return Ok(()),
+                    Err(e) => return Err(e).context("reconnect capture transport"),
+                };
+                serial.set_timeout(Duration::from_millis(100))?;
                 if comdb_version_check.enabled() {
                     if let Some(ref db) = db {
                         verify_device_log_version(
@@ -417,7 +547,10 @@ pub fn run(args: UnilogArgs) -> Result<()> {
                             &mut out_file,
                             show_phy,
                             &filters,
-                            comdb_version_check,
+                            ProbeControl {
+                                policy: comdb_version_check,
+                                cancel,
+                            },
                         )?;
                     }
                 }
@@ -491,44 +624,6 @@ fn replay_from_file(
         log::info!("Replayed {} records from {}", printed, path.display());
     }
     Ok(())
-}
-
-fn open_unilog_port(port_name: &str, baud: u32) -> Result<Box<dyn serialport::SerialPort>> {
-    serialport::new(port_name, baud)
-        .timeout(Duration::from_millis(100))
-        .open()
-        .with_context(|| format!("Failed to open UniLog port {port_name} at {baud} baud"))
-}
-
-fn wait_open_unilog_port(
-    port: &str,
-    baud: u32,
-) -> Result<(String, Box<dyn serialport::SerialPort>)> {
-    loop {
-        let is_present = serialport::available_ports()
-            .context("Failed to list serial ports")?
-            .iter()
-            .any(|candidate| candidate.port_name == port);
-        if !is_present {
-            std::thread::sleep(Duration::from_millis(100));
-            continue;
-        }
-
-        match open_unilog_port(port, baud) {
-            Ok(serial) => {
-                log::info!("Open {} at {} baud", port, baud);
-                return Ok((port.to_string(), serial));
-            }
-            Err(e) => {
-                log::warn!(
-                    "Failed to open UniLog port {} after it appeared: {}. Retrying...",
-                    port,
-                    e
-                );
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        }
-    }
 }
 
 #[cfg(test)]
