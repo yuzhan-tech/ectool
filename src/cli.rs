@@ -28,9 +28,9 @@ pub struct DownloadArgs {
     #[arg(short, long, default_value = "auto")]
     pub port: String,
 
-    /// Download transport
-    #[arg(short = 't', long, value_enum, default_value_t = Transport::Usb)]
-    pub transport: Transport,
+    /// Download transport [default: usb for a 17D1:0001 port, otherwise uart]
+    #[arg(short = 't', long, value_enum)]
+    pub transport: Option<Transport>,
 
     /// Vendor agentboot.bin matching this chip and transport
     #[arg(long)]

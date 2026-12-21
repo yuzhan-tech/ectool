@@ -98,17 +98,22 @@ ectool read \
   --agentboot /path/to/agentboot_usb.bin
 ```
 
+Without `--transport`, a `17D1:0001` port uses USB and any other port uses UART.
+The choice is logged. `--transport` always overrides it: pass `--transport usb`
+if the OS does not report the VID/PID of a native USB port. Choosing `uart` on a
+`17D1:0001` port only warns, but a USB AgentBoot can then write corrupted data
+when the package enables dribble download.
+
 For UART download, both the port and matching UART agentboot must be supplied:
 
 ```sh
 ectool flash firmware.binpkg \
-  --transport uart \
   --port /dev/cu.usbserial \
   --agentboot /path/to/agentboot_uart.bin
 ```
 
 When the package contains transport-specific `_usb.baseini` or `_uart.baseini`
-entries, `ectool` uses only the entry matching the explicit `--transport`.
+entries, `ectool` uses only the entry matching the selected transport.
 AgentBoot baud resolves as `--agent-baud`, bundled `agbaud`, then `921600`. If
 optional controls are absent, the existing AgentBoot `pullup_qspi=1` behavior is
 retained and dribble download is disabled. No external `.baseini` or board

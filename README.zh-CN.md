@@ -86,17 +86,21 @@ ectool read \
   --agentboot /path/to/agentboot_usb.bin
 ```
 
+未指定 `--transport` 时，`17D1:0001` 端口使用 USB，其他端口使用 UART，并在日志中
+显示所选方式。`--transport` 始终优先：如果操作系统没有报告原生 USB 端口的
+VID/PID，请指定 `--transport usb`。在 `17D1:0001` 端口上选择 `uart` 只会给出警告，
+但如果固件包启用了 dribble download，USB AgentBoot 可能写入错误数据。
+
 UART 下载必须同时指定串口和与之匹配的 UART AgentBoot：
 
 ```sh
 ectool flash firmware.binpkg \
-  --transport uart \
   --port /dev/cu.usbserial \
   --agentboot /path/to/agentboot_uart.bin
 ```
 
 当固件包包含与传输方式对应的 `_usb.baseini` 或 `_uart.baseini` 条目时，
-`ectool` 只使用与显式 `--transport` 选项匹配的条目。AgentBoot 波特率按以下
+`ectool` 只使用与所选传输方式匹配的条目。AgentBoot 波特率按以下
 优先级确定：`--agent-baud`、包内 `agbaud`、固定默认值 `921600`。
 如果可选控制项缺失，则保留现有的 AgentBoot `pullup_qspi=1` 行为，并禁用
 dribble download。工具不会读取外部 `.baseini` 或板级配置文件。

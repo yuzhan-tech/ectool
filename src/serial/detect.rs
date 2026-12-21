@@ -1,5 +1,7 @@
 use anyhow::{bail, Context, Result};
 use serialport::{SerialPortInfo, SerialPortType};
+
+use super::port::PortType;
 use std::time::{Duration, Instant};
 
 /// EigenComm's USB download port. This is the only VID/PID ectool
@@ -12,6 +14,20 @@ pub struct DownloadPort {
     pub name: String,
     /// True only when the enumerated port matched 17D1:0001.
     pub verified_usb_download: bool,
+}
+
+impl DownloadPort {
+    /// Infer the transport: 17D1:0001 is USB, any other port is UART.
+    ///
+    /// This is a default, not proof. The OS may not report a USB port's
+    /// VID/PID, so callers should let the user override it.
+    pub fn inferred_port_type(&self) -> PortType {
+        if self.verified_usb_download {
+            PortType::Usb
+        } else {
+            PortType::Uart
+        }
+    }
 }
 
 fn as_download_port(info: &SerialPortInfo) -> Option<DownloadPort> {
@@ -134,6 +150,19 @@ mod tests {
 
         let selected = select_auto_download_port(&ports).unwrap().unwrap();
         assert_eq!(selected.name, "boot");
+    }
+
+    #[test]
+    fn only_the_download_vid_pid_is_inferred_as_usb() {
+        let inferred = |verified_usb_download| {
+            DownloadPort {
+                name: "port".to_string(),
+                verified_usb_download,
+            }
+            .inferred_port_type()
+        };
+        assert_eq!(inferred(true), PortType::Usb);
+        assert_eq!(inferred(false), PortType::Uart);
     }
 
     #[test]

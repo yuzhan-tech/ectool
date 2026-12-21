@@ -30,6 +30,22 @@ fn port_type(transport: Transport) -> PortType {
     }
 }
 
+/// The requested transport, or the one inferred from the port. An explicit
+/// choice always wins, but a contradiction of the detected port is reported.
+fn select_port_type(requested: Option<Transport>, port: &DownloadPort) -> PortType {
+    let inferred = port.inferred_port_type();
+    let selected = requested.map_or(inferred, port_type);
+    if selected == PortType::Uart && inferred == PortType::Usb {
+        log::warn!(
+            "--transport uart overrides the detected native USB download port {}. \
+             If the package enables dribble download, a USB AgentBoot can write \
+             corrupted data and still report success",
+            port.name
+        );
+    }
+    selected
+}
+
 fn load_package(path: &Path) -> Result<BinpkgResult> {
     if path
         .extension()
@@ -47,7 +63,7 @@ fn prepare_download_port(
     args: &DownloadArgs,
     at_port: Option<(&str, u32)>,
 ) -> Result<DownloadPort> {
-    if matches!(args.transport, Transport::Uart) && args.port == "auto" {
+    if matches!(args.transport, Some(Transport::Uart)) && args.port == "auto" {
         bail!("UART download ports are never auto-detected; specify --port");
     }
 
@@ -75,14 +91,30 @@ fn start_session(
     at_port: Option<(&str, u32)>,
     package: Option<&BinpkgResult>,
 ) -> Result<FlashSession> {
-    let resolved = resolve_transfer_config(
-        package,
-        port_type(args.transport),
-        TransferOverrides {
-            agent_baud: args.agent_baud,
-            ..TransferOverrides::default()
-        },
-    )?;
+    let resolve = |port_type| {
+        resolve_transfer_config(
+            package,
+            port_type,
+            TransferOverrides {
+                agent_baud: args.agent_baud,
+                ..TransferOverrides::default()
+            },
+        )
+    };
+    // Reject malformed bundled settings before touching a device. An explicit
+    // port may not exist yet, so without --transport either one may be used.
+    match args.transport {
+        Some(transport) => {
+            resolve(port_type(transport))?;
+        }
+        None if args.port == "auto" => {
+            resolve(PortType::Usb)?;
+        }
+        None => {
+            resolve(PortType::Usb)?;
+            resolve(PortType::Uart)?;
+        }
+    }
     let agent = fs::read(&args.agentboot)
         .with_context(|| format!("Failed to read agentboot {}", args.agentboot.display()))?;
     if agent.is_empty() {
@@ -91,8 +123,18 @@ fn start_session(
 
     let download_port = prepare_download_port(args, at_port)?;
 
-    log::info!("Using download port {}", download_port.name);
-    let port = open_port(&download_port.name, port_type(args.transport))?;
+    let port_type = select_port_type(args.transport, &download_port);
+    let resolved = resolve(port_type)?;
+    log::info!(
+        "Using download port {} ({port_type:?}, {})",
+        download_port.name,
+        if args.transport.is_some() {
+            "from --transport"
+        } else {
+            "inferred"
+        }
+    );
+    let port = open_port(&download_port.name, port_type)?;
     log::info!(
         "Loading agentboot {} at {} baud",
         args.agentboot.display(),
@@ -282,6 +324,21 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transport_is_inferred_from_the_port_unless_requested() {
+        let port = |verified_usb_download| DownloadPort {
+            name: "port".to_string(),
+            verified_usb_download,
+        };
+        assert_eq!(select_port_type(None, &port(true)), PortType::Usb);
+        assert_eq!(select_port_type(None, &port(false)), PortType::Uart);
+        // An explicit choice wins even when it contradicts the port.
+        let uart = Some(Transport::Uart);
+        assert_eq!(select_port_type(uart, &port(true)), PortType::Uart);
+        let usb = Some(Transport::Usb);
+        assert_eq!(select_port_type(usb, &port(false)), PortType::Usb);
+    }
 
     #[test]
     fn cli_image_selection_is_typed_and_validated() {

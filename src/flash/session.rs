@@ -281,6 +281,16 @@ mod tests {
         reset_count: usize,
         baud_changes: Vec<u32>,
         requests: Vec<(u8, u8, Vec<u8>)>,
+        // Scripted agent contract, independent of the host's block-size helper.
+        expected_blocks: VecDeque<usize>,
+        outer_blocks: Vec<usize>,
+        image_header_pending: bool,
+        image_prepared: bool,
+        reject_after_done: bool,
+        refuse_agboot: bool,
+        agboot_sync_count: usize,
+        fail_agboot_sync_from: Option<usize>,
+        reject_preparation: bool,
     }
 
     struct ProtocolMockPort {
@@ -337,7 +347,17 @@ mod tests {
                 ) {
                     state.handshakes.push(value);
                     if state.pending_handshake == Some(value) {
-                        state.rx.extend(value.to_le_bytes());
+                        let mut refuse = false;
+                        if value == crate::flash::consts::AGBOOT_HANDSHAKE {
+                            state.agboot_sync_count += 1;
+                            refuse = state.refuse_agboot
+                                || state
+                                    .fail_agboot_sync_from
+                                    .is_some_and(|stage| state.agboot_sync_count >= stage);
+                        }
+                        if !refuse {
+                            state.rx.extend(value.to_le_bytes());
+                        }
                         state.pending_handshake = None;
                     } else {
                         state.pending_handshake = Some(value);
@@ -393,7 +413,12 @@ mod tests {
 
         let response_payload = if order_id == crate::flash::consts::LPC_COMMAND_ID {
             match command {
-                LPC_BURN_ONE | LPC_FLASH_ERASE => Vec::new(),
+                LPC_BURN_ONE => {
+                    state.image_header_pending = true;
+                    state.image_prepared = true;
+                    Vec::new()
+                }
+                LPC_FLASH_ERASE => Vec::new(),
                 LPC_GET_BURN_STATUS => {
                     if state.burn_status_ok {
                         vec![0, 0, 0, 0]
@@ -427,14 +452,34 @@ mod tests {
                     .expect("mock SEL_IMAGE response was not configured")
                     .to_le_bytes()
                     .to_vec(),
-                CMD_VERIFY_IMAGE | CMD_DOWNLOAD_DATA => Vec::new(),
-                CMD_DATA_HEAD => payload.to_vec(),
+                CMD_VERIFY_IMAGE => Vec::new(),
+                CMD_DOWNLOAD_DATA => {
+                    if !dlboot && state.image_header_pending {
+                        state.image_header_pending = false;
+                    }
+                    Vec::new()
+                }
+                CMD_DATA_HEAD => {
+                    if !dlboot && state.image_prepared && !state.image_header_pending {
+                        let size = u32::from_le_bytes(payload.try_into().unwrap()) as usize;
+                        state.outer_blocks.push(size);
+                        if let Some(expected) = state.expected_blocks.pop_front() {
+                            state.reject_after_done = expected != size;
+                        }
+                    }
+                    payload.to_vec()
+                }
                 CMD_DONE => {
                     if dlboot {
                         state.dlboot_done_count += 1;
                         if state.dlboot_done_count == 2 {
                             state.dlboot_mode = false;
                         }
+                    }
+                    // The agent's receive wrapper checks the completed byte count
+                    // after acknowledging DONE, then returns to LPC on mismatch.
+                    if state.reject_after_done {
+                        state.refuse_agboot = true;
                     }
                     Vec::new()
                 }
@@ -452,7 +497,7 @@ mod tests {
             response_index,
             order_id,
             inverse_order_id,
-            0,
+            u8::from(command == LPC_BURN_ONE && state.reject_preparation),
             response_payload.len() as u8,
         ];
         response.extend_from_slice(&response_payload);
@@ -1033,6 +1078,210 @@ mod tests {
         );
         let error = failed.flash_image(target, &[1, 2, 3, 4], None).unwrap_err();
         assert!(format!("{error:#}").contains("device code -1"));
+    }
+
+    #[test]
+    fn uart_and_usb_blocks_follow_the_encoded_dribble_mode() {
+        use crate::flash::burn::{FlashStorage, ImageKind};
+        use crate::flash::consts::FLEX_IDENTIFIER;
+
+        for (kind, identifier) in [
+            (ImageKind::Ap, AIMG_IDENTIFIER),
+            (ImageKind::FlexFile, FLEX_IDENTIFIER),
+        ] {
+            for port_type in [PortType::Uart, PortType::Usb] {
+                for dribble in [false, true] {
+                    let (mut session, state) = start_mock(
+                        port_type,
+                        [IMGH_IDENTIFIER, identifier, identifier, identifier],
+                        true,
+                        [],
+                    );
+                    session.transfer.dribble_download = dribble;
+                    let expected = if port_type == PortType::Uart && dribble {
+                        vec![0xe000, 0x10000, 0x2004]
+                    } else {
+                        vec![0x10000, 0x10000, 4]
+                    };
+                    state.lock().unwrap().expected_blocks = expected.iter().copied().collect();
+                    let data = vec![0x5a; 0x20004];
+                    let mut events = Vec::new();
+                    session
+                        .flash_image(
+                            ImageTarget {
+                                image_type: kind,
+                                storage: FlashStorage::ApFlash,
+                                address: 0x82000,
+                                tag: "unaligned",
+                            },
+                            &data,
+                            Some(&mut |done, total| events.push((done, total))),
+                        )
+                        .unwrap();
+                    let state = state.lock().unwrap();
+                    assert_eq!(state.outer_blocks, expected);
+                    assert!(state.expected_blocks.is_empty());
+                    assert!(!state.refuse_agboot);
+                    assert_eq!(state.agboot_sync_count, 5); // Two handoffs, three data blocks.
+                    assert_eq!(state.lpc_commands, [LPC_BURN_ONE, LPC_GET_BURN_STATUS]);
+                    assert_eq!(events.len(), 3);
+                    assert_eq!(events[0], (expected[0] as u64, data.len() as u64));
+                    assert_eq!(events.last(), Some(&(data.len() as u64, data.len() as u64)));
+                    let header = &state
+                        .requests
+                        .iter()
+                        .find(|(cmd, order, payload)| {
+                            *cmd == CMD_DOWNLOAD_DATA
+                                && *order != crate::flash::consts::LPC_COMMAND_ID
+                                && payload.len() == 272
+                                && payload[64..68] == identifier.to_le_bytes()
+                                && payload[68..72] == 0x82000u32.to_le_bytes()
+                        })
+                        .unwrap()
+                        .2;
+                    assert_eq!(
+                        header[24],
+                        if port_type == PortType::Usb {
+                            0
+                        } else if dribble {
+                            6
+                        } else {
+                            4
+                        }
+                    );
+                    assert_eq!(state.reset_count, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_dribble_image_crossing_boundary_uses_one_outer_block() {
+        let (mut session, state) =
+            start_mock(PortType::Uart, [IMGH_IDENTIFIER, AIMG_IDENTIFIER], true, []);
+        session.transfer.dribble_download = true;
+        state.lock().unwrap().expected_blocks = [0xf000].into();
+        session
+            .flash_image(
+                ImageTarget {
+                    image_type: crate::flash::burn::ImageKind::Ap,
+                    storage: crate::flash::burn::FlashStorage::ApFlash,
+                    address: 0x82000,
+                    tag: "short AP",
+                },
+                &vec![0x5a; 0xf000],
+                None,
+            )
+            .unwrap();
+        assert_eq!(state.lock().unwrap().outer_blocks, [0xf000]);
+    }
+
+    #[test]
+    fn sync_failures_identify_handoff_or_data_stage_and_never_reset() {
+        for stage in 1..=3 {
+            let (mut session, state) = start_mock(PortType::Uart, [IMGH_IDENTIFIER], true, []);
+            state.lock().unwrap().fail_agboot_sync_from = Some(stage);
+            let error = session
+                .flash_image(
+                    ImageTarget {
+                        image_type: crate::flash::burn::ImageKind::Ap,
+                        storage: crate::flash::burn::FlashStorage::ApFlash,
+                        address: 0x82000,
+                        tag: "AP",
+                    },
+                    &[0x5a; 4],
+                    None,
+                )
+                .unwrap_err();
+            let chain = format!("{error:#}");
+            assert!(
+                chain.contains("LPC_BURN_ONE acknowledged for AP"),
+                "{chain}"
+            );
+            assert!(
+                chain.contains("flash may already be erased or partially written"),
+                "{chain}"
+            );
+            assert!(
+                chain.contains("no automatic reset was attempted"),
+                "{chain}"
+            );
+            assert!(chain.contains("Sync failed for AgBoot"), "{chain}");
+            if stage < 3 {
+                assert!(
+                    chain.contains(&format!("handoff sync {stage}/2")),
+                    "{chain}"
+                );
+            } else {
+                assert!(
+                    chain.contains(
+                        "data-block sync failed for AP at offset 0x0 after 0/4 bytes sent"
+                    ),
+                    "{chain}"
+                );
+            }
+            drop(session);
+            let state = state.lock().unwrap();
+            assert_eq!(state.reset_count, 0);
+            assert_eq!(state.lpc_commands, [LPC_BURN_ONE]);
+            assert!(state.outer_blocks.is_empty());
+        }
+    }
+
+    #[test]
+    fn agent_leaving_after_done_reports_sent_bytes_without_claiming_verification() {
+        let (mut session, state) =
+            start_mock(PortType::Uart, [IMGH_IDENTIFIER, AIMG_IDENTIFIER], true, []);
+        // Deliberately incompatible contract: receive wrapper rejects a block
+        // AFTER DONE, as the agent does for the old short first block.
+        state.lock().unwrap().expected_blocks = [0xe000].into();
+        let mut progress = Vec::new();
+        let error = session
+            .flash_image(
+                ImageTarget {
+                    image_type: crate::flash::burn::ImageKind::Ap,
+                    storage: crate::flash::burn::FlashStorage::ApFlash,
+                    address: 0x82000,
+                    tag: "AP",
+                },
+                &vec![0x5a; 0x20000],
+                Some(&mut |done, total| progress.push((done, total))),
+            )
+            .unwrap_err();
+        let chain = format!("{error:#}");
+        assert!(chain.contains("data-block sync failed for AP at offset 0x10000 after 65536/131072 bytes sent (not verified)"), "{chain}");
+        assert!(chain.contains("LPC_BURN_ONE acknowledged"), "{chain}");
+        assert_eq!(progress, [(65536, 131072)]);
+        drop(session);
+        let state = state.lock().unwrap();
+        assert_eq!(state.lpc_commands, [LPC_BURN_ONE]);
+        assert_eq!(state.reset_count, 0);
+    }
+
+    #[test]
+    fn rejected_preparation_stops_before_handoff_and_preserves_device_error() {
+        let (mut session, state) = start_mock(PortType::Uart, [], true, []);
+        state.lock().unwrap().reject_preparation = true;
+        let error = session
+            .flash_image(
+                ImageTarget {
+                    image_type: crate::flash::burn::ImageKind::Ap,
+                    storage: crate::flash::burn::FlashStorage::ApFlash,
+                    address: 0x82000,
+                    tag: "AP",
+                },
+                &[0x5a; 4],
+                None,
+            )
+            .unwrap_err();
+        let chain = format!("{error:#}");
+        assert!(chain.contains("LPC_BURN_ONE failed for AP"), "{chain}");
+        assert!(chain.contains("rejected by the device"), "{chain}");
+        assert!(!chain.contains("LPC_BURN_ONE acknowledged"), "{chain}");
+        let state = state.lock().unwrap();
+        assert_eq!(state.agboot_sync_count, 0);
+        assert_eq!(state.reset_count, 0);
+        assert_eq!(state.lpc_commands, [LPC_BURN_ONE]);
     }
 
     #[test]

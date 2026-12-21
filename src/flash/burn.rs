@@ -152,81 +152,96 @@ pub fn burn_img(
     );
 
     // 1. LPC Sync
-    burn_sync(port, SyncType::Lpc, 2)?;
+    burn_sync(port, SyncType::Lpc, 2).with_context(|| {
+        format!("LPC synchronization before image preparation failed for {tag}")
+    })?;
 
     // 2. LPC burn one
     let protocol_type = image_type.protocol_type();
-    let ret = lpc_burn_one(port, protocol_type, storage.protocol_value())?;
+    let ret = lpc_burn_one(port, protocol_type, storage.protocol_value())
+        .with_context(|| format!("LPC_BURN_ONE failed for {tag}; flash state is unknown"))?;
     if ret != 0 {
         bail!("lpc_burn_one failed for {}", tag);
     }
 
-    // 3. AGBOOT Sync x2
-    burn_sync(port, SyncType::AgBoot, 2)?;
-    burn_sync(port, SyncType::AgBoot, 2)?;
+    let transfer = (|| {
+        // 3. AGBOOT Sync x2
+        for stage in 1..=2 {
+            burn_sync(port, SyncType::AgBoot, 2)
+                .with_context(|| format!("AgentBoot handoff sync {stage}/2 failed for {tag}"))?;
+        }
 
-    // 4. Base info
-    package_base_info(port, BurnImageType::Head.identifier(), false)
-        .with_context(|| format!("package_base_info failed for {tag}"))?;
+        // 4. Base info
+        package_base_info(port, BurnImageType::Head.identifier(), false)
+            .with_context(|| format!("package_base_info failed for {tag}"))?;
 
-    // 5. Image header
-    let controls = ImageHeaderControls::for_transfer(
-        false,
-        options.dribble_download,
-        address,
-        options.is_usb(),
-    );
-    package_image_head(port, data, protocol_type, address, 0, false, controls)
-        .with_context(|| format!("package_image_head failed for {tag}"))?;
-
-    // 6. Data transfer in 64KB blocks
-    let mut remain = data.len();
-    let mut data_offset: usize = 0;
-    let mut first_block = true;
-
-    let total = data.len() as u64;
-
-    log::debug!("start send file data ...");
-    while remain > 0 {
-        burn_sync(port, SyncType::AgBoot, 2)?;
-        package_base_info(port, protocol_type.identifier(), false)
-            .with_context(|| format!("block base_info failed for {tag}"))?;
-
-        let current_addr = address
-            .checked_add(data_offset as u32)
-            .with_context(|| format!("image address overflow for {tag}"))?;
-        let data_len = outer_block_len(
-            remain,
-            current_addr,
-            options.port_type == PortType::Uart,
-            first_block,
-        );
-
-        let mut cmd = Cmd::new(CMD_DOWNLOAD_DATA);
-        cmd.len = data_len as u32;
-        if let Err(error) = package_data(
-            port,
-            &cmd,
-            &data[data_offset..data_offset + data_len],
+        // 5. Image header
+        let controls = ImageHeaderControls::for_transfer(
             false,
-        ) {
-            return Err(error).with_context(|| format!("package_data failed for {tag}"));
+            options.dribble_download,
+            address,
+            options.is_usb(),
+        );
+        package_image_head(port, data, protocol_type, address, 0, false, controls)
+            .with_context(|| format!("package_image_head failed for {tag}"))?;
+
+        // 6. Data transfer in 64KB blocks
+        let mut remain = data.len();
+        let mut data_offset: usize = 0;
+        let mut first_block = true;
+
+        let total = data.len() as u64;
+
+        log::debug!("start send file data ...");
+        while remain > 0 {
+            burn_sync(port, SyncType::AgBoot, 2).with_context(|| {
+                format!(
+                    "data-block sync failed for {tag} at offset 0x{data_offset:X} \
+                     after {data_offset}/{image_size} bytes sent (not verified)"
+                )
+            })?;
+            package_base_info(port, protocol_type.identifier(), false)
+                .with_context(|| format!("block base_info failed for {tag}"))?;
+
+            let current_addr = address
+                .checked_add(data_offset as u32)
+                .with_context(|| format!("image address overflow for {tag}"))?;
+            let data_len =
+                outer_block_len(remain, current_addr, controls.dribble_download, first_block);
+
+            let mut cmd = Cmd::new(CMD_DOWNLOAD_DATA);
+            cmd.len = data_len as u32;
+            if let Err(error) = package_data(
+                port,
+                &cmd,
+                &data[data_offset..data_offset + data_len],
+                false,
+            ) {
+                return Err(error).with_context(|| format!("package_data failed for {tag}"));
+            }
+
+            data_offset += data_len;
+            remain -= data_len;
+            first_block = false;
+            if let Some(ref mut cb) = progress {
+                cb(data_offset as u64, total);
+            }
         }
 
-        data_offset += data_len;
-        remain -= data_len;
-        first_block = false;
-        if let Some(ref mut cb) = progress {
-            cb(data_offset as u64, total);
-        }
-    }
-
-    log::debug!("almost done burn_img");
-    lpc_get_burn_status(port)
+        log::debug!("almost done burn_img");
+        lpc_get_burn_status(port)
+            .with_context(|| format!("final burn-status query failed for {tag}"))
+    })();
+    transfer.with_context(|| {
+        format!("LPC_BURN_ONE acknowledged for {tag} ({image_type:?}, {storage:?}, address 0x{address:08X}); flash may already be erased or partially written; no automatic reset was attempted")
+    })
 }
 
-fn outer_block_len(remaining: usize, current_addr: u32, is_uart: bool, first_block: bool) -> usize {
-    if is_uart && first_block {
+fn outer_block_len(remaining: usize, current_addr: u32, dribble: bool, first_block: bool) -> usize {
+    // Match the mode actually encoded in the header, not just the transport.
+    // Non-dribble transfers use full 64 KiB blocks even at unaligned addresses.
+    // Images smaller than 64 KiB are sent in one block, even across a boundary.
+    if dribble && first_block && remaining >= MAX_DATA_BLOCK_SIZE {
         let offset = current_addr as usize % MAX_DATA_BLOCK_SIZE;
         if offset != 0 {
             let to_boundary = MAX_DATA_BLOCK_SIZE - offset;
@@ -353,15 +368,16 @@ mod tests {
     use crate::flash::consts::MAX_DATA_BLOCK_SIZE;
 
     #[test]
-    fn usb_blocks_ignore_address_alignment() {
+    fn non_dribble_blocks_ignore_address_alignment() {
         assert_eq!(
             outer_block_len(MAX_DATA_BLOCK_SIZE * 2, 0x1234, false, true),
             MAX_DATA_BLOCK_SIZE
         );
+        assert_eq!(outer_block_len(0x1d6000, 0x82000, false, true), 0x10000);
     }
 
     #[test]
-    fn uart_first_block_ends_at_next_boundary() {
+    fn dribble_first_block_ends_at_next_boundary() {
         assert_eq!(
             outer_block_len(MAX_DATA_BLOCK_SIZE, 0x8000, true, true),
             0x8000
@@ -387,6 +403,9 @@ mod tests {
     #[test]
     fn short_uart_images_are_not_padded_or_split() {
         assert_eq!(outer_block_len(0x1000, 0x1234, true, true), 0x1000);
+        // A short image crossing a boundary still uses a single transfer.
+        assert_eq!(outer_block_len(0xf000, 0x82000, true, true), 0xf000);
+        assert_eq!(outer_block_len(0xffff, 0x8ffff, true, true), 0xffff);
     }
 
     #[test]
