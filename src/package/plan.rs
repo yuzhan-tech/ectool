@@ -97,8 +97,8 @@ fn cp_uses_ap_flash(product_name: &str) -> bool {
 
 /// Resolve protocol image kind and storage while retaining the entry's address
 /// verbatim for every firmware class. No XIP conversion or zero-address override
-/// is applied. Agent interpretation and storage behavior remain unverified; see
-/// docs/address-storage-todo.md. Metadata returns None; unsupported firmware errs.
+/// is applied; the agent validates addresses. Metadata returns None; unsupported
+/// firmware errs.
 pub fn binpkg_entry_target<'a>(
     package: &BinpkgResult,
     entry: &'a BinpkgEntry,

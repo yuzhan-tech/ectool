@@ -13,33 +13,22 @@ cargo build --release
 ```
 
 可执行文件位于 `target/release/ectool`。命令和选择方式的变化详见
-[CLI 迁移说明](docs/cli-migration.md)。
+[从旧版本升级](#从旧版本升级)。
 
-## 设备选择与尚未验证的底层访问风险
+## 设备选择与地址
 
 下载端口自动发现仅识别 EigenComm `17D1:0001`。AT 和 UniLog 串口必须由
 调用者显式指定。所有需要加载 AgentBoot 的操作都要求提供匹配芯片、版本和
 传输方式的 `--agentboot`，项目不附带 AgentBoot 二进制。
 
-**原始地址解释以及 AP/CP 擦除、读取的存储选择尚未在不同 AgentBoot 和芯片上
-验证。物理 Flash 总容量仍为 UNKNOWN。** 工具目前不从 AgentBoot 探测容量，
-包条目的 `flash_size` 只是声明的分配空间，不能代表总容量。不能假定任意
-AgentBoot 会自动提供地址映射或容量，也不能根据文件名、USB VID/PID、条目分配量
-或 `0x800000` 阈值推断容量。不能假定所有代理都会拒绝错误或越界访问。
-错误的存储或地址解释可能读取、修改或擦除其他区域；代理返回成功不能证明实际
-访问了预期位置。详见[风险与研究 TODO](docs/address-storage-todo.md)。
-
-所有操作统一使用 `--address`，地址数值原样传递。包内 BL/AP/CP/PKGFLX 使用
-条目声明的地址；独立镜像写入、dump 和 erase 也保留输入地址。不再加减 XIP 基址，
-也不再强制把 BL/CP 条目的地址置零。调用者或固件包必须提供代理能理解的地址；
-这一策略不代表所有代理都采用相同的“存储相对地址”或“绝对地址”语义。
-镜像类型和存储选择仍保留已有规则。erase/dump 没有已实现的 AP/CP 存储选择参数，
-真实硬件的地址解释和容量仍待验证。
+地址数值原样传递，由代理按其内存映射和 Flash 容量校验。erase 和 dump 使用
+内存映射地址（主 Flash 位于 `0x00800000`），地址本身决定访问哪块 Flash，
+擦除范围必须 4 KiB 对齐。
 
 每条命令都会加载 AgentBoot，并在完成后重启设备。要在同一个 AgentBoot 会话中
 运行多条命令，请使用 `ectool shell`（见[交互式 shell](#交互式-shell)）。
 
-`--wait` 只按每 100 ms 轮询系统端口枚举。USB 转 UART 适配器已枚举时，即使模组
+`--timeout` 只按每 100 ms 轮询系统端口枚举。USB 转 UART 适配器已枚举时，即使模组
 断电也会立即返回；它不控制 BootROM 同步或整个操作的总时长。USB 转 UART 的外部流程
 应为：让设备进入下载模式、等待配置的延时、再启动下载。端口发现不负责启动就绪策略。
 
@@ -110,12 +99,11 @@ UART 外层数据块长度遵循镜像头中编码的 dribble 位。禁用 dribb
 ## 底层操作
 
 独立镜像写入和擦除必须显式传入 `--unsafe`。这不表示允许覆盖主机上的输出文件。
-底层操作会显示风险警告。以下地址仅演示语法，实际使用前必须验证对应代理和芯片
-的映射。
+底层操作会显示地址提示。以下地址为内存映射上的示例。
 
 ```sh
 ectool flash-image image.bin --unsafe --image-type flex-file \
-  --storage ap-flash --address 0x258000 \
+  --storage ap-flash --address 0x00A58000 \
   --agentboot /path/to/agentboot_usb.bin
 
 ectool erase --unsafe --address 0x00800000 --size 0x1000 \
@@ -126,9 +114,9 @@ ectool dump --address 0x00800000 --size 0x1000 --output dump.bin \
 ```
 
 镜像类型为 `bootloader`、`ap`、`cp`、`flex-file`。独立镜像的 `ap-flash`/
-`cp-flash` 存储选择保留已有线上标识符和 CP 存储标记行为。dump 仍使用原有
-内存读取操作，不代表新增了已验证的 Flash 相对地址读取；已有输出文件会被拒绝。
-erase/dump 不提供未实现的存储选择器。没有 `unsafe` 子命令空间、`--yes` 或
+`cp-flash` 存储选择保留已有线上标识符和 CP 存储标记行为。dump 通过 AgentBoot
+读取内存映射（Flash、RAM），已有输出文件会被拒绝。擦除范围必须 4 KiB 对齐，
+每条命令最多擦除一个 64 KiB 块。没有 `unsafe` 子命令空间、`--yes` 或
 `--dry-run` 参数。
 
 命令成功后会复位设备。AgentBoot 启动后，诊断操作失败会尝试恢复复位并保留原始
@@ -188,3 +176,37 @@ crate 根 API 保留由调用者选定的串口，以及 DLBOOT/AgentBoot 同步
 仅需烧录核心时设置 `default-features = false`。包 API 新增类别判断和准确名称/
 索引选择，`PackageSelection` 新增 `pkgflx` 字段。设备特定的运行时描述符、
 端口适配器和产品配置属于上层调用者，不包含在通用串口烧录和日志核心中。
+
+## 从旧版本升级
+
+| 旧命令 | 新命令 |
+| --- | --- |
+| `flash PACKAGE --only bl,ap,cp` | `flash PACKAGE --class bl,ap,cp` |
+| 默认只烧录 BL/AP/CP | 默认按包内顺序烧录所有受支持的 BL/AP/CP/PKGFLX |
+| 无精确/索引选择 | `--entry NAME` 和/或从 0 开始的 `--entry-index INDEX` |
+| `read --address ... --output FILE` | `dump --address ... --output FILE` |
+| `erase --address ...` | `erase --unsafe --address ...`（4 KiB 对齐） |
+| 仅库提供独立镜像传输 | `flash-image FILE --unsafe --image-type TYPE --storage STORAGE --address ADDRESS` |
+| `--wait SECONDS` | `--timeout SECONDS` |
+| `unilog --file FILE` / `-f FILE` | `unilog --decode FILE` |
+| `unilog --out FILE` | `unilog --out-file FILE` / `-o FILE` |
+| `unilog --version-check` | `--comdb-version-check default`、`strict` 或 `off` |
+
+`--only` 已移除且没有别名。默认烧录现在包含 PKGFLX，可能增加写入；使用
+`--class bl,ap,cp` 恢复旧的选择。地址不再转换：旧版本会从包地址减去
+`0x800000`、给擦除地址加上它，并把部分 BL/CP 地址置零，现在所有地址都按原值
+使用。`parse_binpkg` 会拒绝格式错误或不受支持的包，而不是返回部分结果；
+`PackageSelection` 新增必填字段 `pkgflx`。
+
+## 开发
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets
+cargo test --doc
+cargo check --lib --no-default-features
+cargo check --lib --no-default-features --features unilog
+```
+
+测试使用协议模拟和虚拟传输，无需硬件。

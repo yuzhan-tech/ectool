@@ -71,8 +71,7 @@ pub enum Transport {
 }
 
 /// Per-record device timestamp recovered from the entry-start word — EPAT's
-/// `UE Time` column, displayed as `f1:f2:f3:f4`. See
-/// `docs/epat-unilog-re-findings.md` for the bit layout and validation.
+/// `UE Time` column, displayed as `f1:f2:f3:f4`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceTime {
     /// 4-bit high block counter.
@@ -531,7 +530,7 @@ mod tests {
     #[test]
     fn device_time_decodes_known_start_word() {
         // 0x83ea1d80 is the entry-start word for EPAT CSV row 0, whose UE Time is
-        // 00:0059:00:16032 (see docs/epat-unilog-re-findings.md).
+        // 00:0059:00:16032.
         let t = DeviceTime::from_start_word(0x83ea_1d80);
         assert_eq!((t.f1, t.f2, t.f3, t.f4), (0, 59, 0, 16032));
         assert_eq!(t.format_ue(), "00:0059:00:16032");

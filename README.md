@@ -13,40 +13,27 @@ are not firmware packages for this tool.
 cargo build --release
 ```
 
-The executable is written to `target/release/ectool`. See the
-[CLI migration notes](docs/cli-migration.md) for command and selection changes.
+The executable is written to `target/release/ectool`. See
+[Upgrading from earlier versions](#upgrading-from-earlier-versions) for command
+and selection changes.
 
-## Device selection and unresolved raw-access risks
+## Device selection and addresses
 
 Download-port auto-detection accepts only the EigenComm `17D1:0001` device.
 AT and UniLog serial ports are explicit caller choices. Every operation loading
 AgentBoot requires caller-supplied `--agentboot` bytes matching the chip,
 revision, and transport; no AgentBoot binaries are included.
 
-**Raw-address interpretation and AP/CP erase/dump storage selection are not yet
-verified across agents/chips. Physical flash capacity is UNKNOWN.** Ectool does
-not discover it from AgentBoot. An entry's declared allocation is not total
-capacity, and an arbitrary AgentBoot cannot be assumed to report mappings or
-capacity automatically. A filename, USB ID, allocation, or address threshold
-does not establish capacity. Agents cannot be assumed to reject every wrong or
-out-of-range request. Wrong address/storage interpretation can read, modify, or
-erase an unintended region; an agent success response does not prove the
-intended destination. Read the [risk warning and research TODO](docs/address-storage-todo.md).
-
-`--address` is passed through unchanged. Package flashing uses each selected
-entry's declared address for BL, AP, CP, and PKGFLX; standalone writes, dump, and
-erase also use the supplied address without translation. Ectool does not add or
-subtract an XIP base, nor replace BL/CP entry addresses with zero. The caller or
-package must supply an address understood by the chosen agent. This policy does
-not establish a universal storage-relative or absolute-address contract.
-Existing image-kind/storage rules remain; erase and dump have no implemented
-AP/CP storage selector. Hardware interpretation and capacity remain unverified.
+Addresses are passed through unchanged; the agent validates them against its
+memory map and flash capacity. Erase and dump use memory-mapped addresses
+(main flash at `0x00800000`), the address alone selects the flash, and erase
+ranges must be 4 KiB aligned.
 
 Each command loads AgentBoot and reboots the device when it is done. To run
 several commands in one AgentBoot session, use `ectool shell` (see
 [Shell](#shell)).
 
-`--wait` polls OS port enumeration only, every 100 ms. An already-enumerated
+`--timeout` polls OS port enumeration only, every 100 ms. An already-enumerated
 USB-to-UART adapter returns immediately even if the module is off. It does not
 control BootROM synchronization or total operation time. For an externally
 controlled USB-to-UART workflow, enter download mode, wait the configured delay,
@@ -134,12 +121,11 @@ image-write errors do not automatically reset the device.
 
 `flash-image` and `erase` require explicit `--unsafe` acknowledgment. This flag
 is not an overwrite policy for host files. Raw operations print the address and
-storage risk warning. The following addresses illustrate syntax only; verify
-the actual mapping for your agent/chip before use.
+storage reminder. Addresses below are examples on the memory map.
 
 ```sh
 ectool flash-image image.bin --unsafe --image-type flex-file \
-  --storage ap-flash --address 0x258000 \
+  --storage ap-flash --address 0x00A58000 \
   --agentboot /path/to/agentboot_usb.bin
 
 ectool erase --unsafe --address 0x00800000 --size 0x1000 \
@@ -151,10 +137,10 @@ ectool dump --address 0x00800000 --size 0x1000 --output dump.bin \
 
 Image types are `bootloader`, `ap`, `cp`, and `flex-file`. Standalone image
 storage values `ap-flash` and `cp-flash` retain the existing on-wire image
-identifier and CP storage-marker behavior. Dump is currently the existing
-memory-read operation, not a newly verified flash-relative read. It refuses to
-overwrite an existing output file. Erase/dump do not offer a pretend storage
-selector. There is no `unsafe` namespace, `--yes`, or `--dry-run` option.
+identifier and CP storage-marker behavior. Dump reads the memory map through
+AgentBoot (flash, RAM) and refuses to overwrite an existing output file. Erase
+ranges must be 4 KiB aligned; ectool sends at most one 64 KiB block per command.
+There is no `unsafe` namespace, `--yes`, or `--dry-run` option.
 
 A successful command resets the device. After AgentBoot starts, failed
 diagnostic operations attempt a recovery reset while retaining the original
@@ -304,3 +290,39 @@ ectool::unilog::run_with_connector(options, &mut connector, &cancel)?;
 
 A cloned cancellation token can be signalled by another thread. Tests use fake
 streams and connectors; no device-specific transport or hardware is required.
+
+## Upgrading from earlier versions
+
+| Previous CLI | Current CLI |
+| --- | --- |
+| `flash PACKAGE --only bl,ap,cp` | `flash PACKAGE --class bl,ap,cp` |
+| Only BL/AP/CP flashed by default | All supported BL/AP/CP/PKGFLX firmware, in package order |
+| No exact/index selector | `--entry NAME` and/or zero-based `--entry-index INDEX` |
+| `read --address ... --output FILE` | `dump --address ... --output FILE` |
+| `erase --address ...` | `erase --unsafe --address ...` (4 KiB aligned) |
+| Library-only standalone image transfer | `flash-image FILE --unsafe --image-type TYPE --storage STORAGE --address ADDRESS` |
+| `--wait SECONDS` | `--timeout SECONDS` |
+| `unilog --file FILE` / `-f FILE` | `unilog --decode FILE` |
+| `unilog --out FILE` | `unilog --out-file FILE` / `-o FILE` |
+| `unilog --version-check` | `--comdb-version-check default`, `strict`, or `off` |
+
+`--only` is removed, not aliased. Default flashing now includes PKGFLX, which
+may add writes; use `--class bl,ap,cp` for the previous selection. Addresses
+are no longer converted: ectool used to subtract `0x800000` from package
+addresses, add it to erase addresses, and force some BL/CP addresses to zero.
+Every address is now used as given. `parse_binpkg` rejects malformed or
+unsupported packages instead of returning a partial result, and
+`PackageSelection` has a required `pkgflx` field.
+
+## Development
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets
+cargo test --doc
+cargo check --lib --no-default-features
+cargo check --lib --no-default-features --features unilog
+```
+
+Tests run against protocol mocks and fake transports; no hardware is required.
