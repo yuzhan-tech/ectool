@@ -52,6 +52,23 @@ pub const CP_FLASH_MARKER: u16 = 0xe101;
 pub const MAX_DATA_BLOCK_SIZE: usize = 0x10000; // 64KB
 pub const MAX_READ_MEM_SIZE: usize = 240;
 
+/// Flash erase granularity. The agent erases whole sectors, even for a shorter
+/// length, and rejects a start offset that is not sector aligned, so ectool
+/// requires an aligned range.
+pub const ERASE_SECTOR_SIZE: u32 = 0x1000;
+
+/// Largest flash erase unit. The agent erases one command's range itself,
+/// using 64/32/4 KiB units as alignment allows. Ectool splits a range at these
+/// boundaries: each command is at most one block (bounded time, progress per
+/// block), and every aligned block is erased in one operation.
+pub const ERASE_BLOCK_SIZE: u32 = 0x10000;
+
+/// Erase reply wait: a fixed allowance plus a worst-case time per sector.
+/// The agent replies only after the erase, so a reply read timeout means
+/// "still erasing", not a lost command.
+pub const ERASE_BASE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+pub const ERASE_SECTOR_PATIENCE: std::time::Duration = std::time::Duration::from_millis(500);
+
 // Sync types
 #[derive(Debug, Clone, Copy)]
 pub enum SyncType {

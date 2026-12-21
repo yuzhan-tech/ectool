@@ -1,7 +1,7 @@
 use super::transport::FlashTransport;
 use anyhow::Result;
 
-use super::commands::send_recv_lpc_cmd;
+use super::commands::{send_recv_lpc_cmd, send_recv_lpc_cmd_patient};
 use super::consts::*;
 use super::protocol::LpcCmd;
 
@@ -42,7 +42,9 @@ pub fn lpc_get_burn_status(port: &mut (impl FlashTransport + ?Sized)) -> Result<
     Ok(-1)
 }
 
-/// LPC flash erase at a given address and size.
+/// LPC flash erase. Payload is `size: u32 LE, address: u32 LE`; the agent
+/// answers any failure (bad address, misalignment, erase error) with one
+/// generic NAK code, so the error alone does not say which check failed.
 pub fn lpc_flash_erase(
     port: &mut (impl FlashTransport + ?Sized),
     addr: u32,
@@ -52,7 +54,9 @@ pub fn lpc_flash_erase(
     cmd.len = 8;
     let mut data = size.to_le_bytes().to_vec();
     data.extend_from_slice(&addr.to_le_bytes());
-    send_recv_lpc_cmd(port, &cmd, &data)?;
+    let sectors = u64::from(size.div_ceil(ERASE_SECTOR_SIZE));
+    let patience = ERASE_BASE_PATIENCE + ERASE_SECTOR_PATIENCE * sectors as u32;
+    send_recv_lpc_cmd_patient(port, &cmd, &data, Some(patience))?;
     Ok(0)
 }
 

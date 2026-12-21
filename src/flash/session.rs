@@ -804,7 +804,7 @@ mod tests {
                 .unwrap();
             assert_eq!(progress.last(), Some(&(129, 129)));
             assert_eq!(session.read(0x1234, 241).unwrap()[0], 0x34);
-            session.erase(0x2000, 0x401).unwrap();
+            session.erase(0x802000, 0x2000).unwrap();
             assert_eq!(state.lock().unwrap().reset_count, 0);
             session.finish_reset().unwrap();
             let state = state.lock().unwrap();
@@ -1347,12 +1347,12 @@ mod tests {
         let mut erase_events = Vec::new();
         let mut progress = |completed, total| erase_events.push((completed, total));
         session
-            .erase_with_progress(0x0000_2000, 0x401, Some(&mut progress))
+            .erase_with_progress(0x0080_2000, 0x2000, Some(&mut progress))
             .unwrap();
 
         assert_eq!(data.len(), 241);
         assert_eq!(data[0], 0x34);
-        assert_eq!(erase_events, [(0x400, 0x401), (0x401, 0x401)]);
+        assert_eq!(erase_events, [(0x2000, 0x2000)]);
         assert_eq!(state.lock().unwrap().reset_count, 0);
 
         session.finish_reset().unwrap();
@@ -1372,7 +1372,7 @@ mod tests {
                 .iter()
                 .filter(|command| **command == LPC_FLASH_ERASE)
                 .count(),
-            2
+            1
         );
         assert!(state.handshakes.contains(&LPC_HANDSHAKE));
     }
@@ -1380,9 +1380,18 @@ mod tests {
     #[test]
     fn erase_and_read_wire_addresses_are_unchanged_across_the_old_bias_threshold() {
         use crate::flash::consts::LPC_COMMAND_ID;
-        for address in [0, 0x1234, 0x7fffff, 0x800000, 0xa58000, u32::MAX - 0x400] {
+        for address in [
+            0,
+            0x1000,
+            0x7ff000,
+            0x800000,
+            0xa58000,
+            0xa5f000,
+            0x0800_0000,
+            u32::MAX - 0x1fff,
+        ] {
             let (mut session, state) = start_mock(PortType::Usb, [], true, []);
-            session.erase(address, 0x401).unwrap();
+            session.erase(address, 0x2000).unwrap();
             session.read(address, 1).unwrap();
             let state = state.lock().unwrap();
             let erases: Vec<_> = state
@@ -1398,7 +1407,12 @@ mod tests {
                     )
                 })
                 .collect();
-            assert_eq!(erases, [(address, 0x400), (address + 0x400, 1)]);
+            let first = (0x10000 - address % 0x10000).min(0x2000);
+            let mut expected = vec![(address, first)];
+            if first < 0x2000 {
+                expected.push((address + first, 0x2000 - first));
+            }
+            assert_eq!(erases, expected);
             let (_, _, read) = state
                 .requests
                 .iter()
@@ -1406,6 +1420,52 @@ mod tests {
                 .unwrap();
             assert_eq!(u32::from_le_bytes(read[4..8].try_into().unwrap()), address);
         }
+    }
+
+    #[test]
+    fn erase_rejects_unaligned_ranges_before_sending_any_erase() {
+        // A sub-sector erase command still wipes the whole sector, and the
+        // agent rejects the next unaligned one. Refuse such ranges up front.
+        for (address, size) in [
+            (0x803000, 0x400),
+            (0x803000, 0x1001),
+            (0x803400, 0x1000),
+            (0x802000, 0x401),
+        ] {
+            let (mut session, state) = start_mock(PortType::Usb, std::iter::empty(), true, [true]);
+            let error = session.erase(address, size).unwrap_err();
+            assert!(format!("{error:#}").contains("4 KiB sector aligned"));
+            let state = state.lock().unwrap();
+            assert!(!state.lpc_commands.contains(&LPC_FLASH_ERASE));
+        }
+    }
+
+    #[test]
+    fn erase_splits_at_block_boundaries() {
+        use crate::flash::consts::LPC_COMMAND_ID;
+        let (mut session, state) = start_mock(PortType::Usb, [], true, []);
+        session.erase(0x80_e000, 0x2_4000).unwrap();
+        let state = state.lock().unwrap();
+        let erases: Vec<_> = state
+            .requests
+            .iter()
+            .filter(|(command, order, _)| *command == LPC_FLASH_ERASE && *order == LPC_COMMAND_ID)
+            .map(|(_, _, p)| {
+                (
+                    u32::from_le_bytes(p[4..8].try_into().unwrap()),
+                    u32::from_le_bytes(p[..4].try_into().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            erases,
+            [
+                (0x80_e000, 0x2000),
+                (0x81_0000, 0x1_0000),
+                (0x82_0000, 0x1_0000),
+                (0x83_0000, 0x2000),
+            ]
+        );
     }
 
     #[test]

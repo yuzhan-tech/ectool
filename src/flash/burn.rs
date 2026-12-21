@@ -283,6 +283,16 @@ pub fn erase_flash_range_with_progress(
         bail!("erase size must be greater than zero for {}", tag);
     }
 
+    if !addr.is_multiple_of(ERASE_SECTOR_SIZE) || !size.is_multiple_of(ERASE_SECTOR_SIZE) {
+        bail!(
+            "erase range for {} must be 4 KiB sector aligned (address 0x{:X}, size 0x{:X}): \
+             AgentBoot erases whole 4 KiB sectors and rejects unaligned offsets",
+            tag,
+            addr,
+            size
+        );
+    }
+
     let mut lpc_addr = addr;
     addr.checked_add(size - 1)
         .context("erase range overflows 32-bit address space")?;
@@ -293,11 +303,22 @@ pub fn erase_flash_range_with_progress(
     burn_sync(port, SyncType::Lpc, 2)?;
 
     while remain > 0 {
-        let chunk = remain.min(0x400);
-        let ret = lpc_flash_erase(port, lpc_addr, chunk)?;
+        let to_block_end = ERASE_BLOCK_SIZE - lpc_addr % ERASE_BLOCK_SIZE;
+        let chunk = remain.min(to_block_end);
+        let started = std::time::Instant::now();
+        let ret = lpc_flash_erase(port, lpc_addr, chunk).with_context(|| {
+            format!(
+                "erase of 0x{chunk:X} bytes at 0x{lpc_addr:08X} failed after 0x{:X} of 0x{size:X} bytes completed",
+                size - remain
+            )
+        })?;
         if ret != 0 {
             return Ok(ret);
         }
+        log::debug!(
+            "erased 0x{chunk:X} bytes at 0x{lpc_addr:08X} in {} ms",
+            started.elapsed().as_millis()
+        );
         remain -= chunk;
         if remain > 0 {
             lpc_addr = lpc_addr

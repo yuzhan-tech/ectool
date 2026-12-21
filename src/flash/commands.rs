@@ -272,15 +272,75 @@ pub fn send_recv_cmd(
     })
 }
 
+/// Treats read timeouts as "device still busy" until a deadline, for commands
+/// whose reply waits on slow flash work. Resending such a command early would
+/// queue a duplicate behind the one still running.
+struct Patient<'a, P: FlashTransport + ?Sized> {
+    inner: &'a mut P,
+    deadline: std::time::Instant,
+}
+impl<P: FlashTransport + ?Sized> std::io::Read for Patient<'_, P> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match self.inner.read(buf) {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        && std::time::Instant::now() < self.deadline => {}
+                other => return other,
+            }
+        }
+    }
+}
+impl<P: FlashTransport + ?Sized> std::io::Write for Patient<'_, P> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+impl<P: FlashTransport + ?Sized> crate::transport::Transport for Patient<'_, P> {
+    fn set_timeout(&mut self, timeout: std::time::Duration) -> std::io::Result<()> {
+        self.inner.set_timeout(timeout)
+    }
+}
+impl<P: FlashTransport + ?Sized> FlashTransport for Patient<'_, P> {
+    fn clear_input(&mut self) -> std::io::Result<()> {
+        self.inner.clear_input()
+    }
+    fn set_baud_rate(&mut self, baud: u32) -> std::io::Result<()> {
+        self.inner.set_baud_rate(baud)
+    }
+    fn write_frame(&mut self, frame: &[u8]) -> std::io::Result<()> {
+        self.inner.write_frame(frame)
+    }
+}
+
 fn send_recv_lpc_cmd_once(
     port: &mut (impl FlashTransport + ?Sized),
     cmd: &LpcCmd,
     data: &[u8],
+    patience: Option<std::time::Duration>,
 ) -> Result<Vec<u8>> {
     let request = build_lpc_request(cmd, data)?;
     log::debug!("CMD LPC {}", hex::encode(&request));
     port.write_frame(&request)
         .with_context(|| command_label(cmd.cmd))?;
+    if let Some(patience) = patience {
+        let mut patient = Patient {
+            inner: port,
+            deadline: std::time::Instant::now() + patience,
+        };
+        return read_validated_response(
+            &mut patient,
+            cmd.cmd,
+            cmd.index,
+            cmd.order_id,
+            cmd.norder_id,
+            true,
+            MAX_LPC_RSP_DATA_LEN,
+        );
+    }
     read_validated_response(
         port,
         cmd.cmd,
@@ -298,6 +358,17 @@ pub fn send_recv_lpc_cmd(
     cmd: &LpcCmd,
     data: &[u8],
 ) -> Result<Vec<u8>> {
+    send_recv_lpc_cmd_patient(port, cmd, data, None)
+}
+
+/// Like [`send_recv_lpc_cmd`], but each attempt waits up to `patience` for
+/// the reply instead of one transport timeout.
+pub fn send_recv_lpc_cmd_patient(
+    port: &mut (impl FlashTransport + ?Sized),
+    cmd: &LpcCmd,
+    data: &[u8],
+    patience: Option<std::time::Duration>,
+) -> Result<Vec<u8>> {
     validate_request_length(cmd.cmd, cmd.len, data)?;
 
     let mut last_error = None;
@@ -310,7 +381,7 @@ pub fn send_recv_lpc_cmd(
                     command_label(cmd.cmd)
                 )
             })
-            .and_then(|()| send_recv_lpc_cmd_once(port, cmd, data));
+            .and_then(|()| send_recv_lpc_cmd_once(port, cmd, data, patience));
         match result {
             Ok(payload) => return Ok(payload),
             Err(error) if error.downcast_ref::<DeviceResponseState>().is_some() => {
@@ -1074,8 +1145,77 @@ mod tests {
         );
         let mut port = ScriptedPort::new([Some(valid)], 2);
 
-        let data = send_recv_lpc_cmd_once(&mut port, &command, &[]).unwrap();
+        let data = send_recv_lpc_cmd_once(&mut port, &command, &[], None).unwrap();
 
         assert_eq!(data, [0, 0, 0, 0]);
+    }
+
+    /// Times out a fixed number of reads before passing through, like a
+    /// device that is still busy erasing.
+    struct Busy {
+        inner: ScriptedPort,
+        busy_reads: usize,
+    }
+    impl Read for Busy {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.busy_reads > 0 {
+                self.busy_reads -= 1;
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "busy"));
+            }
+            self.inner.read(buf)
+        }
+    }
+    impl Write for Busy {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    impl crate::transport::Transport for Busy {
+        fn set_timeout(&mut self, _: Duration) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl crate::FlashTransport for Busy {
+        fn clear_input(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn set_baud_rate(&mut self, _: u32) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn busy_erase_reply(busy_reads: usize) -> Busy {
+        let valid = response(0x10, 0, LPC_COMMAND_ID, LPC_COMMAND_ID_INV, 0, &[], true);
+        Busy {
+            inner: ScriptedPort::new([Some(valid)], 64),
+            busy_reads,
+        }
+    }
+
+    #[test]
+    fn patient_command_waits_through_read_timeouts_without_resending() {
+        let mut command = LpcCmd::new(0x10);
+        command.len = 8;
+        let mut port = busy_erase_reply(5);
+        super::send_recv_lpc_cmd_patient(
+            &mut port,
+            &command,
+            &[0; 8],
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert_eq!(port.inner.writes().len(), 1);
+    }
+
+    #[test]
+    fn impatient_command_resends_after_a_read_timeout() {
+        let mut command = LpcCmd::new(0x10);
+        command.len = 8;
+        let mut port = busy_erase_reply(1);
+        super::send_recv_lpc_cmd(&mut port, &command, &[0; 8]).unwrap();
+        assert_eq!(port.inner.writes().len(), 2);
     }
 }
