@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use serialport::{ClearBuffer, SerialPort};
+use std::io::{Read, Write};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +40,7 @@ pub fn open_port(path: &str, port_type: PortType) -> Result<Box<dyn SerialPort>>
 }
 
 /// Write data to serial port, chunking on non-Windows to avoid USB CDC issues.
-pub fn com_write(port: &mut dyn SerialPort, data: &[u8]) -> Result<()> {
+pub fn com_write(port: &mut (impl Write + ?Sized), data: &[u8]) -> Result<()> {
     log::debug!("COM WRITE: {} bytes", data.len());
 
     if cfg!(target_os = "windows") || data.len() <= 64 {
@@ -63,7 +64,7 @@ pub fn clear_input(port: &mut dyn SerialPort) -> Result<()> {
 
 /// Read exactly `len` bytes or return an error that records how much of the
 /// frame arrived. Protocol callers must not accept a truncated response.
-pub fn com_read_exact(port: &mut dyn SerialPort, len: usize) -> Result<Vec<u8>> {
+pub fn com_read_exact(port: &mut (impl Read + ?Sized), len: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
     let mut total = 0;
 
@@ -94,7 +95,7 @@ pub fn com_read_exact(port: &mut dyn SerialPort, len: usize) -> Result<Vec<u8>> 
 ///
 /// Returns whatever bytes are available within the timeout, which may be fewer
 /// than `len`. Returns `None` only if zero bytes were read (timeout with no data).
-pub fn com_read(port: &mut dyn SerialPort, len: usize) -> Result<Option<Vec<u8>>> {
+pub fn com_read(port: &mut (impl Read + ?Sized), len: usize) -> Result<Option<Vec<u8>>> {
     if len == 0 {
         return Ok(None);
     }
@@ -104,10 +105,20 @@ pub fn com_read(port: &mut dyn SerialPort, len: usize) -> Result<Option<Vec<u8>>
 
     while total < len {
         match port.read(&mut buf[total..]) {
+            Ok(0) => bail!(
+                "Transport response ended after {} of {} expected bytes",
+                total,
+                len
+            ),
             Ok(n) => {
                 total += n;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
                 break;
             }
             Err(e) => return Err(e).context("Serial read failed"),

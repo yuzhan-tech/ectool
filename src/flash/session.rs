@@ -1,5 +1,6 @@
 //! High-level ownership of an active EigenComm download session.
 
+use super::transport::{FlashTransport, SerialFlashTransport};
 use anyhow::{bail, Context, Result};
 use serialport::SerialPort;
 
@@ -99,13 +100,13 @@ pub fn resolve_transfer_config(
     })
 }
 
-/// An active AgentBoot session over a caller-selected serial port.
+/// An active AgentBoot session over a caller-provided download transport.
 ///
-/// The session performs no serial I/O when dropped. Call [`Self::finish_reset`]
+/// The session performs no transport I/O when dropped. Call [`Self::finish_reset`]
 /// explicitly after successful work. Failed diagnostic reads and erases
 /// attempt a recovery reset while retaining the original operation error.
 pub struct FlashSession {
-    port: Box<dyn SerialPort>,
+    port: Box<dyn FlashTransport>,
     transfer: TransferConfig,
 }
 
@@ -113,7 +114,21 @@ impl FlashSession {
     /// Synchronize with DLBOOT, load caller-provided AgentBoot bytes, and switch
     /// a UART transport to the negotiated AgentBoot baud.
     pub fn start(
-        mut port: Box<dyn SerialPort>,
+        port: Box<dyn SerialPort>,
+        agent: AgentBootConfig<'_>,
+        transfer: TransferConfig,
+    ) -> Result<Self> {
+        Self::start_with_transport(Box::new(SerialFlashTransport::new(port)), agent, transfer)
+    }
+
+    /// Start over a caller-opened transport without serial-port emulation.
+    ///
+    /// The caller configures finite I/O timeouts and any device-specific setup.
+    /// USB transfers never request baud changes. UART transfers require a
+    /// working baud-change implementation. All subsequent image, erase, read
+    /// and reset exchanges use this same transport, with no automatic reconnect.
+    pub fn start_with_transport(
+        mut port: Box<dyn FlashTransport>,
         agent: AgentBootConfig<'_>,
         transfer: TransferConfig,
     ) -> Result<Self> {
@@ -226,7 +241,7 @@ impl FlashSession {
     }
 }
 
-fn reset_port(port: &mut dyn SerialPort) -> Result<()> {
+fn reset_port(port: &mut dyn FlashTransport) -> Result<()> {
     let ret = sys_reset(port)?;
     if ret != 0 {
         bail!("device reset returned device code {ret}");
@@ -265,6 +280,7 @@ mod tests {
         reset_acks: VecDeque<bool>,
         reset_count: usize,
         baud_changes: Vec<u32>,
+        requests: Vec<(u8, u8, Vec<u8>)>,
     }
 
     struct ProtocolMockPort {
@@ -370,6 +386,7 @@ mod tests {
             (u32::from_le_bytes(frame[4..8].try_into().unwrap()) & 0x00ff_ffff) as usize;
         let payload = &frame[8..8 + payload_length];
         state.commands.push(command);
+        state.requests.push((command, order_id, payload.to_vec()));
         if order_id == crate::flash::consts::LPC_COMMAND_ID {
             state.lpc_commands.push(command);
         }
@@ -575,6 +592,305 @@ mod tests {
         )
         .unwrap();
         (session, state)
+    }
+
+    #[derive(Default)]
+    struct NativeState {
+        reads: usize,
+        writes: usize,
+        flushes: usize,
+        clears: usize,
+        baud_requests: Vec<u32>,
+        dropped: usize,
+        fail_write: bool,
+        fail_clear: bool,
+        eof: bool,
+        timeout: Option<Duration>,
+    }
+
+    // Implements only the public transport capabilities, not SerialPort. The
+    // protocol fixture below it is shared with the serial compatibility tests.
+    // Three-byte writes require write_all; buffered output requires flush.
+    struct NativeTransport {
+        device: ProtocolMockPort,
+        observed: Arc<Mutex<NativeState>>,
+        pending: Vec<u8>,
+        supports_baud: bool,
+    }
+    impl Read for NativeTransport {
+        fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+            let mut observed = self.observed.lock().unwrap();
+            observed.reads += 1;
+            if observed.eof {
+                return Ok(0);
+            }
+            drop(observed);
+            let len = data.len().min(3);
+            self.device.read(&mut data[..len]).map_err(|error| {
+                if error.kind() == io::ErrorKind::TimedOut {
+                    io::Error::new(io::ErrorKind::WouldBlock, "native idle")
+                } else {
+                    error
+                }
+            })
+        }
+    }
+    impl Write for NativeTransport {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let mut observed = self.observed.lock().unwrap();
+            observed.writes += 1;
+            if observed.fail_write {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "injected disconnect",
+                ));
+            }
+            let len = data.len().min(3);
+            self.pending.extend_from_slice(&data[..len]);
+            Ok(len)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.observed.lock().unwrap().flushes += 1;
+            self.device.write_all(&self.pending)?;
+            self.pending.clear();
+            Ok(())
+        }
+    }
+    impl crate::Transport for NativeTransport {
+        fn set_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+            self.observed.lock().unwrap().timeout = Some(timeout);
+            Ok(())
+        }
+    }
+    impl FlashTransport for NativeTransport {
+        fn clear_input(&mut self) -> io::Result<()> {
+            let mut observed = self.observed.lock().unwrap();
+            observed.clears += 1;
+            if observed.fail_clear {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "input discard unavailable",
+                ));
+            }
+            self.device.state.lock().unwrap().rx.clear();
+            Ok(())
+        }
+        fn set_baud_rate(&mut self, baud: u32) -> io::Result<()> {
+            self.observed.lock().unwrap().baud_requests.push(baud);
+            if !self.supports_baud {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "no UART baud control",
+                ));
+            }
+            self.device.state.lock().unwrap().baud_changes.push(baud);
+            Ok(())
+        }
+    }
+    impl Drop for NativeTransport {
+        fn drop(&mut self) {
+            self.observed.lock().unwrap().dropped += 1;
+        }
+    }
+
+    fn native_fixture(
+        supports_baud: bool,
+        burn_status_ok: bool,
+    ) -> (
+        NativeTransport,
+        Arc<Mutex<MockState>>,
+        Arc<Mutex<NativeState>>,
+    ) {
+        let (device, state) = ProtocolMockPort::new(
+            [
+                IMGH_IDENTIFIER,
+                AGBT_IDENTIFIER,
+                IMGH_IDENTIFIER,
+                AIMG_IDENTIFIER,
+            ],
+            burn_status_ok,
+            [true],
+        );
+        state.lock().unwrap().rx.extend([0xde, 0xad]); // Must be discarded before sync.
+        let observed = Arc::new(Mutex::new(NativeState::default()));
+        let transport = NativeTransport {
+            device,
+            observed: observed.clone(),
+            pending: Vec::new(),
+            supports_baud,
+        };
+        (transport, state, observed)
+    }
+
+    fn start_native(transport: NativeTransport, port_type: PortType) -> Result<FlashSession> {
+        FlashSession::start_with_transport(
+            Box::new(transport),
+            AgentBootConfig {
+                data: &[0x11, 0x22, 0x33, 0x44],
+                baud: 460_800,
+                pullup_qspi: true,
+            },
+            TransferConfig {
+                port_type,
+                dribble_download: false,
+            },
+        )
+    }
+
+    #[test]
+    fn native_transport_runs_full_lifecycle_with_fragmented_buffered_io() {
+        for port_type in [PortType::Usb, PortType::Uart] {
+            let (mut transport, state, observed) =
+                native_fixture(port_type == PortType::Uart, true);
+            crate::Transport::set_timeout(&mut transport, Duration::from_millis(25)).unwrap();
+            let mut session = start_native(transport, port_type).unwrap();
+            let mut progress = Vec::new();
+            session
+                .flash_image(
+                    ImageTarget {
+                        image_type: crate::ImageKind::Ap,
+                        storage: crate::FlashStorage::ApFlash,
+                        address: 0x82000,
+                        tag: "native AP",
+                    },
+                    &[0x5a; 129],
+                    Some(&mut |done, total| progress.push((done, total))),
+                )
+                .unwrap();
+            assert_eq!(progress.last(), Some(&(129, 129)));
+            assert_eq!(session.read(0x1234, 241).unwrap()[0], 0x34);
+            session.erase(0x2000, 0x401).unwrap();
+            assert_eq!(state.lock().unwrap().reset_count, 0);
+            session.finish_reset().unwrap();
+            let state = state.lock().unwrap();
+            assert_eq!(state.reset_count, 1);
+            assert!(state.handshakes.contains(&DLBOOT_HANDSHAKE));
+            assert!(state.handshakes.contains(&LPC_HANDSHAKE));
+            let observed = observed.lock().unwrap();
+            assert_eq!(observed.timeout, Some(Duration::from_millis(25)));
+            assert!(observed.clears > 0);
+            assert!(observed.reads > 0);
+            assert!(observed.flushes > 0);
+            assert!(observed.writes > observed.flushes); // Short writes, not single-frame writes.
+            assert_eq!(observed.dropped, 1);
+            assert_eq!(
+                observed.baud_requests,
+                if port_type == PortType::Uart {
+                    vec![460_800]
+                } else {
+                    vec![]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn native_uart_requires_baud_control_and_reports_its_error() {
+        let (transport, state, observed) = native_fixture(false, true);
+        let error = start_native(transport, PortType::Uart).err().unwrap();
+        assert!(format!("{error:#}").contains("failed to switch UART to AgentBoot baud 460800"));
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(observed.lock().unwrap().baud_requests, [460_800]);
+        assert_eq!(observed.lock().unwrap().dropped, 1);
+        assert_eq!(state.lock().unwrap().reset_count, 0);
+    }
+
+    #[test]
+    fn native_start_validates_arguments_before_any_io() {
+        for (data, baud) in [(&[][..], 460_800), (&[1][..], 0)] {
+            let (transport, state, observed) = native_fixture(false, true);
+            let result = FlashSession::start_with_transport(
+                Box::new(transport),
+                AgentBootConfig {
+                    data,
+                    baud,
+                    pullup_qspi: true,
+                },
+                TransferConfig {
+                    port_type: PortType::Usb,
+                    dribble_download: false,
+                },
+            );
+            assert!(result.is_err());
+            let observed = observed.lock().unwrap();
+            assert_eq!(
+                (observed.reads, observed.writes, observed.clears),
+                (0, 0, 0)
+            );
+            assert_eq!(observed.dropped, 1);
+            assert!(state.lock().unwrap().requests.is_empty());
+        }
+    }
+
+    #[test]
+    fn native_clear_failure_stops_start_without_sending_or_resetting() {
+        let (transport, state, observed) = native_fixture(false, true);
+        observed.lock().unwrap().fail_clear = true;
+        let error = start_native(transport, PortType::Usb).err().unwrap();
+        assert!(format!("{error:#}").contains("input discard unavailable"));
+        let observed = observed.lock().unwrap();
+        assert_eq!(observed.writes, 0);
+        assert_eq!(observed.dropped, 1);
+        assert_eq!(state.lock().unwrap().reset_count, 0);
+    }
+
+    #[test]
+    fn native_failed_flash_and_drop_never_reset_or_reconnect() {
+        for disconnect in [false, true] {
+            let (transport, state, observed) = native_fixture(false, false);
+            let mut session = start_native(transport, PortType::Usb).unwrap();
+            observed.lock().unwrap().fail_write = disconnect;
+            let error = session
+                .flash_image(
+                    ImageTarget {
+                        image_type: crate::ImageKind::Ap,
+                        storage: crate::FlashStorage::ApFlash,
+                        address: 0x82000,
+                        tag: "native AP",
+                    },
+                    &[0x5a; 4],
+                    None,
+                )
+                .unwrap_err();
+            let chain = format!("{error:#}");
+            assert!(
+                chain.contains(if disconnect {
+                    "injected disconnect"
+                } else {
+                    "device code -1"
+                }),
+                "{chain}"
+            );
+            let writes = observed.lock().unwrap().writes;
+            drop(session);
+            assert_eq!(observed.lock().unwrap().writes, writes);
+            assert_eq!(observed.lock().unwrap().dropped, 1);
+            assert_eq!(state.lock().unwrap().reset_count, 0);
+        }
+    }
+
+    #[test]
+    fn native_diagnostic_failure_keeps_existing_recovery_reset_contract() {
+        let (transport, state, observed) = native_fixture(false, true);
+        let mut session = start_native(transport, PortType::Usb).unwrap();
+        let error = session.read(0, 0).unwrap_err();
+        assert!(format!("{error:#}").contains("read failed; device reset after the failure"));
+        assert_eq!(state.lock().unwrap().reset_count, 1);
+        drop(session);
+        assert_eq!(state.lock().unwrap().reset_count, 1);
+        assert_eq!(observed.lock().unwrap().dropped, 1);
+    }
+
+    #[test]
+    fn native_eof_in_optional_sync_read_is_not_treated_as_idle() {
+        let (mut transport, _, observed) = native_fixture(false, true);
+        observed.lock().unwrap().eof = true;
+        let error = crate::serial::port::com_read(&mut transport, 1).unwrap_err();
+        assert!(format!("{error:#}").contains("ended after 0 of 1 expected bytes"));
+        assert_eq!(observed.lock().unwrap().reads, 1);
     }
 
     fn entry(name: &str, data: &[u8]) -> BinpkgEntry {

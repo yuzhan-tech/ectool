@@ -1,23 +1,28 @@
+use super::transport::FlashTransport;
 use anyhow::{bail, Context, Result};
-use serialport::SerialPort;
 
 use super::consts::SyncType;
-use crate::serial::port::{clear_input, com_read, com_read_exact, com_write};
+use crate::serial::port::{com_read, com_read_exact};
 
 /// Perform handshake sync with the device.
 ///
 /// Sends the handshake value repeatedly until the device echoes it back.
 /// For DLBOOT sync, also reads and checks an extra byte (must be 0).
-pub fn burn_sync(port: &mut dyn SerialPort, sync_type: SyncType, counter: u32) -> Result<()> {
+pub fn burn_sync(
+    port: &mut (impl FlashTransport + ?Sized),
+    sync_type: SyncType,
+    counter: u32,
+) -> Result<()> {
     log::debug!("burn_sync {:?} counter={}", sync_type, counter);
 
     let handshake = sync_type.handshake_value();
     let send_buf = handshake.to_le_bytes();
 
     for _i in 0..50 {
-        clear_input(port).context("Failed to clear stale data before synchronization")?;
+        port.clear_input()
+            .context("Failed to clear stale data before synchronization")?;
         for _j in 0..counter {
-            com_write(port, &send_buf)?;
+            port.write_frame(&send_buf)?;
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
 
@@ -43,7 +48,8 @@ pub fn burn_sync(port: &mut dyn SerialPort, sync_type: SyncType, counter: u32) -
             }
 
             if recv_buf == send_buf {
-                clear_input(port).context("Failed to clear serial input after synchronization")?;
+                port.clear_input()
+                    .context("Failed to clear input after synchronization")?;
                 log::debug!("sync done");
                 return Ok(());
             }

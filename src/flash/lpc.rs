@@ -1,5 +1,5 @@
+use super::transport::FlashTransport;
 use anyhow::Result;
-use serialport::SerialPort;
 
 use super::commands::send_recv_lpc_cmd;
 use super::consts::*;
@@ -7,7 +7,7 @@ use super::protocol::LpcCmd;
 
 /// LPC burn one: tell the agent to prepare for a specific image type.
 pub fn lpc_burn_one(
-    port: &mut dyn SerialPort,
+    port: &mut (impl FlashTransport + ?Sized),
     img_type: BurnImageType,
     stor_type: u8,
 ) -> Result<i32> {
@@ -32,7 +32,7 @@ pub fn lpc_burn_one(
 
 /// LPC get burn status: check if the previous burn completed successfully.
 /// Expects response data of b'\0\0\0\0'.
-pub fn lpc_get_burn_status(port: &mut dyn SerialPort) -> Result<i32> {
+pub fn lpc_get_burn_status(port: &mut (impl FlashTransport + ?Sized)) -> Result<i32> {
     let cmd = LpcCmd::new(LPC_GET_BURN_STATUS);
     let data = send_recv_lpc_cmd(port, &cmd, &[])?;
     log::debug!("lpc_get_burn_status response {}", hex::encode(&data));
@@ -43,7 +43,11 @@ pub fn lpc_get_burn_status(port: &mut dyn SerialPort) -> Result<i32> {
 }
 
 /// LPC flash erase at a given address and size.
-pub fn lpc_flash_erase(port: &mut dyn SerialPort, addr: u32, size: u32) -> Result<i32> {
+pub fn lpc_flash_erase(
+    port: &mut (impl FlashTransport + ?Sized),
+    addr: u32,
+    size: u32,
+) -> Result<i32> {
     let mut cmd = LpcCmd::new(LPC_FLASH_ERASE);
     cmd.len = 8;
     let mut data = size.to_le_bytes().to_vec();
@@ -53,7 +57,11 @@ pub fn lpc_flash_erase(port: &mut dyn SerialPort, addr: u32, size: u32) -> Resul
 }
 
 /// Read at most 240 bytes from an address through the LPC agent.
-pub fn lpc_read_mem(port: &mut dyn SerialPort, addr: u32, size: u32) -> Result<Vec<u8>> {
+pub fn lpc_read_mem(
+    port: &mut (impl FlashTransport + ?Sized),
+    addr: u32,
+    size: u32,
+) -> Result<Vec<u8>> {
     if size as usize > MAX_READ_MEM_SIZE {
         anyhow::bail!(
             "LPC read size {} exceeds protocol maximum {}",
@@ -78,7 +86,7 @@ pub fn lpc_read_mem(port: &mut dyn SerialPort, addr: u32, size: u32) -> Result<V
 }
 
 /// LPC system reset. Expects response data of b'ZzZzZzZz'.
-pub fn lpc_sys_reset(port: &mut dyn SerialPort) -> Result<i32> {
+pub fn lpc_sys_reset(port: &mut (impl FlashTransport + ?Sized)) -> Result<i32> {
     let cmd = LpcCmd::new(LPC_SYS_RST);
     let data = send_recv_lpc_cmd(port, &cmd, &[])?;
     log::debug!("lpc_sys_reset response {}", hex::encode(&data));

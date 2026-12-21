@@ -17,3 +17,6 @@ pub mod session;
 /// Low-level handshake synchronization for protocol tests and advanced
 /// tooling.
 pub mod sync;
+
+/// Caller-provided download transport capabilities and serial adapter.
+pub mod transport;

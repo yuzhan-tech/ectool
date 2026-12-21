@@ -1,5 +1,5 @@
+use super::transport::FlashTransport;
 use anyhow::{bail, Context, Result};
-use serialport::SerialPort;
 
 use super::commands::*;
 use super::consts::*;
@@ -79,7 +79,7 @@ impl ImageTransferOptions {
 /// Sequence: select/verify HEAD -> image_head(AGBOOT) -> DLBOOT sync ->
 /// select/verify BL -> download_data.
 pub fn burn_agboot(
-    port: &mut dyn SerialPort,
+    port: &mut (impl FlashTransport + ?Sized),
     agent_data: &[u8],
     baud: u32,
     pullup_qspi: bool,
@@ -122,7 +122,7 @@ pub fn burn_agboot(
 /// Sequence: LPC sync -> lpc_burn_one -> AGBOOT sync x2 -> base_info ->
 ///           image_head -> (loop: AGBOOT sync + 64KB chunks) -> lpc_get_burn_status
 pub fn burn_img(
-    port: &mut dyn SerialPort,
+    port: &mut (impl FlashTransport + ?Sized),
     data: &[u8],
     target: ImageTarget<'_>,
     options: ImageTransferOptions,
@@ -248,7 +248,7 @@ fn outer_block_len(remaining: usize, current_addr: u32, is_uart: bool, first_blo
 /// Taking `min(remaining, 1 KiB)` guarantees the final request never extends
 /// outside the user-requested range.
 pub fn erase_flash_range(
-    port: &mut dyn SerialPort,
+    port: &mut (impl FlashTransport + ?Sized),
     addr: u32,
     size: u32,
     tag: &str,
@@ -262,7 +262,7 @@ pub fn erase_flash_range(
 /// The callback is optional and no terminal output is produced by this
 /// operation.
 pub fn erase_flash_range_with_progress(
-    port: &mut dyn SerialPort,
+    port: &mut (impl FlashTransport + ?Sized),
     addr: u32,
     size: u32,
     tag: &str,
@@ -314,7 +314,11 @@ pub fn erase_flash_range_with_progress(
 }
 
 /// Read an arbitrary range in protocol-sized chunks.
-pub fn read_memory_range(port: &mut dyn SerialPort, addr: u32, size: u32) -> Result<Vec<u8>> {
+pub fn read_memory_range(
+    port: &mut (impl FlashTransport + ?Sized),
+    addr: u32,
+    size: u32,
+) -> Result<Vec<u8>> {
     if size == 0 {
         bail!("read size must be greater than zero");
     }
@@ -337,7 +341,7 @@ pub fn read_memory_range(port: &mut dyn SerialPort, addr: u32, size: u32) -> Res
 }
 
 /// Reset the device via LPC command.
-pub fn sys_reset(port: &mut dyn SerialPort) -> Result<i32> {
+pub fn sys_reset(port: &mut (impl FlashTransport + ?Sized)) -> Result<i32> {
     burn_sync(port, SyncType::Lpc, 2)?;
     let ret = lpc_sys_reset(port)?;
     Ok(ret)

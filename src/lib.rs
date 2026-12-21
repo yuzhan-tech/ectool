@@ -42,6 +42,21 @@
 //! # }
 //! ```
 
+//! Caller-opened byte backends can use the same lifecycle without implementing
+//! serial-port emulation:
+//!
+//! ```no_run
+//! use ectool::{AgentBootConfig, FlashSession, FlashTransport, TransferConfig};
+//!
+//! fn start(
+//!     transport: Box<dyn FlashTransport>,
+//!     agent: AgentBootConfig<'_>,
+//!     config: TransferConfig,
+//! ) -> anyhow::Result<FlashSession> {
+//!     FlashSession::start_with_transport(transport, agent, config)
+//! }
+//! ```
+
 pub mod flash;
 pub mod package;
 pub mod serial;
@@ -64,4 +79,5 @@ pub use serial::detect::{
 };
 pub use serial::port::{open_port, PortType};
 
+pub use flash::transport::{FlashTransport, SerialFlashTransport};
 pub use transport::{CancellationToken, Connector, SerialConnector, Transport};

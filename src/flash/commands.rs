@@ -1,11 +1,11 @@
+use super::transport::FlashTransport;
 use anyhow::{anyhow, bail, Context, Result};
-use serialport::SerialPort;
 use sha2::{Digest, Sha256};
 use std::fmt;
 
 use super::consts::*;
 use super::protocol::*;
-use crate::serial::port::{clear_input, com_read_exact, com_write};
+use crate::serial::port::com_read_exact;
 use crate::util::checksum::{crc8_maxim, self_def_check1};
 
 fn command_label(command: u8) -> String {
@@ -111,7 +111,7 @@ fn build_lpc_request(cmd: &LpcCmd, data: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn read_validated_response(
-    port: &mut dyn SerialPort,
+    port: &mut (impl FlashTransport + ?Sized),
     request_cmd: u8,
     request_index: u8,
     request_order_id: u8,
@@ -197,14 +197,15 @@ fn read_validated_response(
 }
 
 fn send_recv_cmd_once(
-    port: &mut dyn SerialPort,
+    port: &mut (impl FlashTransport + ?Sized),
     cmd: &Cmd,
     data: &[u8],
     dlboot: bool,
 ) -> Result<Vec<u8>> {
     let request = build_cmd_request(cmd, data, dlboot)?;
     log::debug!("CMD {}", hex::encode(&request));
-    com_write(port, &request).with_context(|| command_label(cmd.cmd))?;
+    port.write_frame(&request)
+        .with_context(|| command_label(cmd.cmd))?;
     std::thread::sleep(std::time::Duration::from_millis(2));
     read_validated_response(
         port,
@@ -223,7 +224,7 @@ fn send_recv_cmd_once(
 /// on each attempt. This is important because the on-wire length contains a
 /// CRC8 byte and must never become the input to a subsequent retry.
 pub fn send_recv_cmd(
-    port: &mut dyn SerialPort,
+    port: &mut (impl FlashTransport + ?Sized),
     cmd: &Cmd,
     data: &[u8],
     dlboot: bool,
@@ -233,7 +234,8 @@ pub fn send_recv_cmd(
 
     let mut last_error = None;
     for attempt in 1..=MAX_COMMAND_ATTEMPTS {
-        let result = clear_input(port)
+        let result = port
+            .clear_input()
             .with_context(|| {
                 format!(
                     "{} attempt {attempt}: clearing stale input",
@@ -270,10 +272,15 @@ pub fn send_recv_cmd(
     })
 }
 
-fn send_recv_lpc_cmd_once(port: &mut dyn SerialPort, cmd: &LpcCmd, data: &[u8]) -> Result<Vec<u8>> {
+fn send_recv_lpc_cmd_once(
+    port: &mut (impl FlashTransport + ?Sized),
+    cmd: &LpcCmd,
+    data: &[u8],
+) -> Result<Vec<u8>> {
     let request = build_lpc_request(cmd, data)?;
     log::debug!("CMD LPC {}", hex::encode(&request));
-    com_write(port, &request).with_context(|| command_label(cmd.cmd))?;
+    port.write_frame(&request)
+        .with_context(|| command_label(cmd.cmd))?;
     read_validated_response(
         port,
         cmd.cmd,
@@ -286,12 +293,17 @@ fn send_recv_lpc_cmd_once(port: &mut dyn SerialPort, cmd: &LpcCmd, data: &[u8]) 
 }
 
 /// Send an LPC command with the vendor-compatible retry bound.
-pub fn send_recv_lpc_cmd(port: &mut dyn SerialPort, cmd: &LpcCmd, data: &[u8]) -> Result<Vec<u8>> {
+pub fn send_recv_lpc_cmd(
+    port: &mut (impl FlashTransport + ?Sized),
+    cmd: &LpcCmd,
+    data: &[u8],
+) -> Result<Vec<u8>> {
     validate_request_length(cmd.cmd, cmd.len, data)?;
 
     let mut last_error = None;
     for attempt in 1..=MAX_COMMAND_ATTEMPTS {
-        let result = clear_input(port)
+        let result = port
+            .clear_input()
             .with_context(|| {
                 format!(
                     "{} attempt {attempt}: clearing stale input",
@@ -355,7 +367,10 @@ fn version_diagnostics(data: &[u8]) -> String {
 
 /// Query and log the bootloader version response without imposing a numeric
 /// compatibility policy. The V2.3 host only requires command success.
-pub fn package_get_version(port: &mut dyn SerialPort, dlboot: bool) -> Result<Vec<u8>> {
+pub fn package_get_version(
+    port: &mut (impl FlashTransport + ?Sized),
+    dlboot: bool,
+) -> Result<Vec<u8>> {
     let cmd = Cmd::new(CMD_GET_VERSION);
     let data = send_recv_cmd(port, &cmd, &[], dlboot)?;
     log::debug!("GET_VERSION: {}", version_diagnostics(&data));
@@ -363,7 +378,11 @@ pub fn package_get_version(port: &mut dyn SerialPort, dlboot: bool) -> Result<Ve
 }
 
 /// Select image type on device and validate the returned identifier.
-pub fn package_sel_image(port: &mut dyn SerialPort, img_type: u32, dlboot: bool) -> Result<()> {
+pub fn package_sel_image(
+    port: &mut (impl FlashTransport + ?Sized),
+    img_type: u32,
+    dlboot: bool,
+) -> Result<()> {
     let cmd = Cmd::new(CMD_SEL_IMAGE);
     let data = send_recv_cmd(port, &cmd, &[], dlboot)?;
     if data.len() != 4 {
@@ -384,7 +403,7 @@ pub fn package_sel_image(port: &mut dyn SerialPort, img_type: u32, dlboot: bool)
 }
 
 /// Verify image on device.
-pub fn package_verify_image(port: &mut dyn SerialPort, dlboot: bool) -> Result<()> {
+pub fn package_verify_image(port: &mut (impl FlashTransport + ?Sized), dlboot: bool) -> Result<()> {
     let cmd = Cmd::new(CMD_VERIFY_IMAGE);
     let data = send_recv_cmd(port, &cmd, &[], dlboot)?;
     if !data.is_empty() {
@@ -394,7 +413,11 @@ pub fn package_verify_image(port: &mut dyn SerialPort, dlboot: bool) -> Result<(
 }
 
 /// Query version, select an image class, and verify it.
-pub fn package_base_info(port: &mut dyn SerialPort, img_type: u32, dlboot: bool) -> Result<()> {
+pub fn package_base_info(
+    port: &mut (impl FlashTransport + ?Sized),
+    img_type: u32,
+    dlboot: bool,
+) -> Result<()> {
     package_get_version(port, dlboot)?;
     package_sel_image(port, img_type, dlboot)?;
     package_verify_image(port, dlboot)
@@ -422,7 +445,11 @@ fn validate_transfer_size(remaining: u32, transfer_size: u32) -> Result<usize> {
 }
 
 /// Send DATA_HEAD and validate the negotiated transfer size.
-fn package_data_head(port: &mut dyn SerialPort, remaining: u32, dlboot: bool) -> Result<usize> {
+fn package_data_head(
+    port: &mut (impl FlashTransport + ?Sized),
+    remaining: u32,
+    dlboot: bool,
+) -> Result<usize> {
     let mut cmd = Cmd::new(CMD_DATA_HEAD);
     cmd.len = 4;
     let data = remaining.to_le_bytes();
@@ -439,7 +466,7 @@ fn package_data_head(port: &mut dyn SerialPort, remaining: u32, dlboot: bool) ->
 }
 
 fn package_data_single(
-    port: &mut dyn SerialPort,
+    port: &mut (impl FlashTransport + ?Sized),
     cmd: &Cmd,
     data: &[u8],
     dlboot: bool,
@@ -448,7 +475,7 @@ fn package_data_single(
     Ok(())
 }
 
-fn package_done(port: &mut dyn SerialPort, dlboot: bool) -> Result<()> {
+fn package_done(port: &mut (impl FlashTransport + ?Sized), dlboot: bool) -> Result<()> {
     let cmd = Cmd::new(CMD_DONE);
     send_recv_cmd(port, &cmd, &[], dlboot)?;
     Ok(())
@@ -456,7 +483,7 @@ fn package_done(port: &mut dyn SerialPort, dlboot: bool) -> Result<()> {
 
 /// Transfer data using DATA_HEAD, one or more DOWNLOAD_DATA packets, then DONE.
 pub fn package_data(
-    port: &mut dyn SerialPort,
+    port: &mut (impl FlashTransport + ?Sized),
     base_cmd: &Cmd,
     data: &[u8],
     dlboot: bool,
@@ -491,7 +518,7 @@ pub fn package_data(
 
 /// Build and send a deterministic, zero-initialized image header.
 pub fn package_image_head(
-    port: &mut dyn SerialPort,
+    port: &mut (impl FlashTransport + ?Sized),
     image: &[u8],
     img_type: BurnImageType,
     addr: u32,
@@ -578,6 +605,22 @@ mod tests {
         fn clear_count(&self) -> usize {
             self.state.lock().unwrap().clear_count
         }
+    }
+
+    #[test]
+    fn serial_transport_retains_platform_specific_write_pacing() {
+        use crate::FlashTransport;
+        let mut port = ScriptedPort::new([], 1);
+        port.write_frame(&[0x5a; 130]).unwrap();
+        let lengths: Vec<_> = port.writes().iter().map(Vec::len).collect();
+        assert_eq!(
+            lengths,
+            if cfg!(windows) {
+                vec![130]
+            } else {
+                vec![64, 64, 2]
+            }
+        );
     }
 
     impl Read for ScriptedPort {
