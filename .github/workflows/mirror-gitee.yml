@@ -1,0 +1,48 @@
+name: mirror to Gitee
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Overwrite Gitee's main if it has diverged"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-gitee
+
+jobs:
+  mirror:
+    if: github.repository_owner == 'yuzhan-tech'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Push main and tags
+        env:
+          GITEE_SSH_KEY: ${{ secrets.GITEE_SSH_KEY }}
+          GITEE_URL: git@gitee.com:${{ github.repository }}.git
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GITEE_SSH_KEY" ]; then
+            echo "::error::The GITEE_SSH_KEY secret is not set"
+            exit 1
+          fi
+          install -d -m 700 ~/.ssh
+          (umask 077; printf '%s\n' "$GITEE_SSH_KEY" > ~/.ssh/gitee)
+          echo "gitee.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEKxHSJ7084RmkJ4YdEi5tngynE8aZe2uEoVVsB/OvYN" > ~/.ssh/gitee_known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/gitee -o IdentitiesOnly=yes -o UserKnownHostsFile=~/.ssh/gitee_known_hosts -o ConnectTimeout=20"
+          # Without force, a diverged main fails here instead of losing commits.
+          git push $FORCE "$GITEE_URL" refs/remotes/origin/main:refs/heads/main
+          git push "$GITEE_URL" --tags
