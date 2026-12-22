@@ -57,6 +57,8 @@
 //! }
 //! ```
 
+#[cfg(feature = "cli")]
+pub mod commands;
 pub mod flash;
 pub mod package;
 pub mod serial;

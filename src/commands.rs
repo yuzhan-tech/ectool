@@ -1,0 +1,829 @@
+//! The package, raw flash and shell commands, for command-line tools.
+//!
+//! These are the arguments, checks and output of the `ectool` commands without
+//! its device handling: callers pass a function that opens their own transport
+//! and returns a started [`FlashSession`]. Results are printed to stdout, and
+//! warnings and progress to stderr.
+use crate::{
+    binpkg_entry_target, entry_class, parse_binpkg, plan_selected_binpkg_images, BinpkgResult,
+    EntryClass, EntrySelection, FlashSession, FlashStorage, ImageTarget, PackageSelection,
+    PlannedImage,
+};
+use anyhow::{bail, Context, Result};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use dialoguer::{theme::ColorfulTheme, Confirm, MultiSelect};
+use indicatif::{ProgressBar, ProgressStyle};
+use std::fs;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+
+pub const RAW_ADDRESS_WARNING: &str = "WARNING: Addresses are passed unchanged and validated only by the agent. Erase and dump use memory-mapped addresses (main flash at 0x00800000); the address alone selects the flash.";
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum FirmwareClass {
+    Bl,
+    Ap,
+    Cp,
+    Pkgflx,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ImageType {
+    Bootloader,
+    Ap,
+    Cp,
+    FlexFile,
+}
+impl From<ImageType> for crate::ImageKind {
+    fn from(value: ImageType) -> Self {
+        match value {
+            ImageType::Bootloader => Self::Bootloader,
+            ImageType::Ap => Self::Ap,
+            ImageType::Cp => Self::Cp,
+            ImageType::FlexFile => Self::FlexFile,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Storage {
+    ApFlash,
+    CpFlash,
+}
+impl From<Storage> for crate::FlashStorage {
+    fn from(value: Storage) -> Self {
+        match value {
+            Storage::ApFlash => Self::ApFlash,
+            Storage::CpFlash => Self::CpFlash,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct FlashArgs {
+    /// Firmware package, identified by validated contents rather than suffix
+    pub file: PathBuf,
+    #[command(flatten)]
+    pub selection: SelectionArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct FlashImageArgs {
+    pub file: PathBuf,
+    /// Acknowledge raw-write risks (required)
+    #[arg(long = "unsafe", required = true)]
+    pub unsafe_ack: bool,
+    #[arg(long, value_enum)]
+    pub image_type: ImageType,
+    #[arg(long, value_enum)]
+    pub storage: Storage,
+    /// Address passed unchanged to the image header
+    #[arg(long)]
+    pub address: String,
+}
+
+#[derive(Debug, Args)]
+pub struct EraseArgs {
+    /// Acknowledge raw-erase risks (required)
+    #[arg(long = "unsafe", required = true)]
+    pub unsafe_ack: bool,
+    /// Memory-mapped, 4 KiB-aligned start address (flash starts at 0x00800000)
+    #[arg(long)]
+    pub address: String,
+    #[arg(long)]
+    pub size: String,
+}
+
+#[derive(Debug, Args)]
+pub struct DumpArgs {
+    /// Memory-mapped bus address (flash starts at 0x00800000)
+    #[arg(long)]
+    pub address: String,
+    #[arg(long)]
+    pub size: String,
+    /// New output file; an existing file is never overwritten
+    #[arg(short, long)]
+    pub output: PathBuf,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct SelectionArgs {
+    /// Exact, case-sensitive package entry names (repeat or comma-separated)
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["class", "interactive"])]
+    pub entry: Vec<String>,
+    /// Stable zero-based entry indices shown by inspect (repeat or comma-separated)
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["class", "interactive"])]
+    pub entry_index: Vec<usize>,
+    /// Firmware classes to include (repeat or comma-separated)
+    #[arg(long, value_enum, value_delimiter = ',', conflicts_with_all = ["entry", "entry_index", "interactive"])]
+    pub class: Vec<FirmwareClass>,
+    /// Terminal checkbox selector, followed by plan review and confirmation
+    #[arg(long, conflicts_with_all = ["entry", "entry_index", "class"])]
+    pub interactive: bool,
+}
+
+pub const SHELL_HELP: &str = "Each line takes the same syntax as the one-shot command, without the connection and AgentBoot options: flash, flash-image, erase, dump, inspect. Raw writes and erases still need --unsafe. `help` lists commands; `exit`, Ctrl-D or Ctrl-C leaves AgentBoot and boots the normal firmware. A failed command reports its error and keeps AgentBoot running. With --script or piped input, the shell stops at the first failure.";
+
+/// One line typed into the shell.
+#[derive(Debug, Parser)]
+#[command(
+    name = "shell",
+    about = "Commands run on the loaded AgentBoot",
+    no_binary_name = true,
+    disable_version_flag = true
+)]
+pub struct ShellLine {
+    #[command(subcommand)]
+    pub command: ShellCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ShellCommand {
+    /// Validate a package and list every entry, including metadata
+    Inspect { file: PathBuf },
+    /// Flash supported package firmware
+    Flash(FlashArgs),
+    /// Write a standalone image using explicit protocol image type and storage
+    #[command(after_long_help = RAW_ADDRESS_WARNING)]
+    FlashImage(FlashImageArgs),
+    /// Erase a raw range with the address passed unchanged
+    #[command(after_long_help = RAW_ADDRESS_WARNING)]
+    Erase(EraseArgs),
+    /// Dump memory-mapped bytes (flash, RAM) through AgentBoot
+    #[command(after_long_help = RAW_ADDRESS_WARNING)]
+    Dump(DumpArgs),
+    /// Leave AgentBoot and boot the normal firmware
+    #[command(alias = "quit")]
+    Exit,
+}
+
+fn parse_u32(value: &str, label: &str) -> Result<u32> {
+    let value = value.trim();
+    let (digits, radix) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .map(|digits| (digits, 16))
+        .unwrap_or((value, 10));
+    u32::from_str_radix(digits, radix).with_context(|| format!("Invalid {label} value: {value}"))
+}
+
+/// Read and fully validate a package.
+pub fn load_package(path: &Path) -> Result<BinpkgResult> {
+    let data = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    parse_binpkg(&data, true).with_context(|| format!("Failed to parse {}", path.display()))
+}
+
+/// Read a caller-chosen AgentBoot image.
+pub fn read_agentboot(path: &Path) -> Result<Vec<u8>> {
+    let agent =
+        fs::read(path).with_context(|| format!("Failed to read agentboot {}", path.display()))?;
+    if agent.is_empty() {
+        bail!("agentboot {} is empty", path.display());
+    }
+    Ok(agent)
+}
+
+/// The planner selection these options describe.
+pub fn package_selection(args: &SelectionArgs) -> EntrySelection {
+    if !args.entry.is_empty() || !args.entry_index.is_empty() {
+        return EntrySelection::Entries {
+            names: args.entry.clone(),
+            indices: args.entry_index.clone(),
+        };
+    }
+    if args.class.is_empty() {
+        return EntrySelection::All;
+    }
+    let mut selected = PackageSelection {
+        bootloader: false,
+        ap: false,
+        cp: false,
+        pkgflx: false,
+    };
+    for class in &args.class {
+        match class {
+            FirmwareClass::Bl => selected.bootloader = true,
+            FirmwareClass::Ap => selected.ap = true,
+            FirmwareClass::Cp => selected.cp = true,
+            FirmwareClass::Pkgflx => selected.pkgflx = true,
+        }
+    }
+    EntrySelection::Classes(selected)
+}
+
+fn storage_name(storage: FlashStorage) -> &'static str {
+    match storage {
+        FlashStorage::ApFlash => "ap-flash",
+        FlashStorage::CpFlash => "cp-flash",
+    }
+}
+
+/// Left-aligned columns separated by two spaces.
+fn table<const N: usize>(rows: &[[String; N]]) -> String {
+    let mut out = String::new();
+    let widths: [usize; N] = std::array::from_fn(|column| {
+        rows.iter()
+            .map(|row| row[column].chars().count())
+            .max()
+            .unwrap_or(0)
+    });
+    for row in rows {
+        let line: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(cell, width)| format!("{cell:<width$}"))
+            .collect();
+        out.push_str(line.join("  ").trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+/// List every package entry, including metadata.
+pub fn inspect(package: &BinpkgResult) -> String {
+    let mut rows = vec![[
+        "INDEX",
+        "NAME",
+        "CLASS",
+        "STATUS",
+        "STORAGE",
+        "PACKAGE_ADDRESS",
+        "RESOLVED_TARGET",
+        "SIZE",
+        "DECLARED_ALLOCATION",
+    ]
+    .map(String::from)];
+    let mut problems = String::new();
+    for (index, entry) in package.entries.iter().enumerate() {
+        let (status, storage, target) = match binpkg_entry_target(package, entry) {
+            Ok(Some(target)) => {
+                let status = match plan_selected_binpkg_images(
+                    package,
+                    &EntrySelection::Entries {
+                        names: vec![],
+                        indices: vec![index],
+                    },
+                ) {
+                    Ok(_) => "flashable",
+                    Err(error) => {
+                        // Kept out of the table so a long reason cannot widen it.
+                        problems.push_str(&format!("Entry {index} is invalid: {error}\n"));
+                        "invalid"
+                    }
+                };
+                (
+                    status,
+                    storage_name(target.storage),
+                    format!("0x{:08X}", target.address),
+                )
+            }
+            Ok(None) => ("metadata", "-", "-".into()),
+            Err(_) => ("unsupported", "-", "-".into()),
+        };
+        rows.push([
+            index.to_string(),
+            entry.name.clone(),
+            entry.image_type.clone(),
+            status.into(),
+            storage.into(),
+            format!("0x{:08X}", entry.addr),
+            target,
+            entry.image_size.to_string(),
+            entry.flash_size.to_string(),
+        ]);
+    }
+    format!(
+        "Product: {} | physical flash capacity: UNKNOWN\n{}{problems}Target addresses are passed unchanged from package entries; agent storage mappings are unverified. Declared allocations are not total physical capacity.\n",
+        package.product_name,
+        table(&rows)
+    )
+}
+
+fn report_unsupported(package: &BinpkgResult) {
+    for (index, entry) in package.entries.iter().enumerate() {
+        if entry_class(entry) == EntryClass::Unsupported {
+            eprintln!("Unsupported loadable entry {index}: {} ({}). It cannot be flashed; default selection fails. Use an explicit supported selection to exclude it.", entry.name, entry.image_type);
+        }
+    }
+}
+
+fn interactive_selection(package: &BinpkgResult) -> Result<EntrySelection> {
+    if !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+        || !std::io::stderr().is_terminal()
+    {
+        bail!("--interactive requires a terminal for input and display");
+    }
+    print!("{}", inspect(package));
+    let mut indices = Vec::new();
+    let mut labels = Vec::new();
+    for (index, entry) in package.entries.iter().enumerate() {
+        if matches!(
+            entry_class(entry),
+            EntryClass::Metadata | EntryClass::Unsupported
+        ) {
+            continue;
+        }
+        // An invalid supported entry must be reported, not silently removed.
+        plan_selected_binpkg_images(
+            package,
+            &EntrySelection::Entries {
+                names: vec![],
+                indices: vec![index],
+            },
+        )?;
+        indices.push(index);
+        labels.push(format!(
+            "[{index}] {} ({}, {} bytes)",
+            entry.name, entry.image_type, entry.image_size
+        ));
+    }
+    if indices.is_empty() {
+        bail!("package has no supported flashable entries");
+    }
+    let checked = vec![true; labels.len()];
+    let selected = MultiSelect::with_theme(&ColorfulTheme::default())
+        .with_prompt("Select firmware (Space toggles, Enter reviews; metadata cannot be selected)")
+        .items(&labels)
+        .defaults(&checked)
+        .interact_opt()?
+        .context("Selection cancelled before opening the download port")?;
+    Ok(EntrySelection::Entries {
+        names: vec![],
+        indices: selected.into_iter().map(|choice| indices[choice]).collect(),
+    })
+}
+
+fn print_plan(plan: &[PlannedImage<'_>]) {
+    println!("Flash plan (package order; physical capacity UNKNOWN):");
+    for image in plan {
+        println!(
+            "  [{}] {} | {} | {} | target 0x{:08X} | {} bytes",
+            image.index,
+            image.entry.name,
+            image.entry.image_type,
+            storage_name(image.target.storage),
+            image.target.address,
+            image.entry.image_size
+        );
+    }
+}
+
+fn progress_bar(total: u64, label: &str) -> ProgressBar {
+    let progress = ProgressBar::new(total);
+    progress.set_style(
+        ProgressStyle::default_bar()
+            .template(&format!(
+                "  {{bar:40.cyan/blue}} {{percent:>3}}% {{pos:>7}}/{{len:7}} {label}"
+            ))
+            .expect("static progress template is valid")
+            .progress_chars("##-"),
+    );
+    progress
+}
+
+fn validate_range(address: u32, size: u32) -> Result<()> {
+    if size == 0 {
+        bail!("size must be greater than zero");
+    }
+    address
+        .checked_add(size - 1)
+        .context("address range overflows 32-bit space")?;
+    Ok(())
+}
+
+/// A command validated on the host, ready to run on an AgentBoot session.
+pub enum Job {
+    Flash {
+        package: BinpkgResult,
+        selection: EntrySelection,
+    },
+    Image {
+        data: Vec<u8>,
+        label: String,
+        image_type: crate::ImageKind,
+        storage: FlashStorage,
+        address: u32,
+    },
+    Erase {
+        address: u32,
+        size: u32,
+    },
+    Dump {
+        address: u32,
+        size: u32,
+        output: PathBuf,
+    },
+}
+
+impl Job {
+    /// Validate a package and its selection, and show the plan. With
+    /// `interactive`, also ask for the entries and a confirmation.
+    pub fn flash(args: &FlashArgs) -> Result<Job> {
+        let package = load_package(&args.file)?;
+        report_unsupported(&package);
+        let selection = if args.selection.interactive {
+            interactive_selection(&package)?
+        } else {
+            package_selection(&args.selection)
+        };
+        let plan = plan_selected_binpkg_images(&package, &selection)?;
+        print_plan(&plan);
+        if args.selection.interactive
+            && !Confirm::with_theme(&ColorfulTheme::default())
+                .with_prompt("Flash exactly this plan?")
+                .default(false)
+                .interact()?
+        {
+            bail!("Flash cancelled before any device I/O");
+        }
+        log::info!("Package product: {}", package.product_name);
+        Ok(Job::Flash { package, selection })
+    }
+
+    /// Read a standalone image and check its address range.
+    pub fn image(args: &FlashImageArgs) -> Result<Job> {
+        let address = parse_u32(&args.address, "address")?;
+        let data = fs::read(&args.file)
+            .with_context(|| format!("Failed to read {}", args.file.display()))?;
+        let size = u32::try_from(data.len()).context("image is too large")?;
+        validate_range(address, size)?;
+        let label = args.file.display().to_string();
+        let image_type: crate::ImageKind = args.image_type.into();
+        let storage: FlashStorage = args.storage.into();
+        eprintln!(
+            "Raw write: {label}, {image_type:?}, {}, address 0x{address:08X} (unchanged), {size} bytes",
+            storage_name(storage)
+        );
+        Ok(Job::Image {
+            data,
+            label,
+            image_type,
+            storage,
+            address,
+        })
+    }
+
+    /// Check an erase range.
+    pub fn erase(args: &EraseArgs) -> Result<Job> {
+        let address = parse_u32(&args.address, "address")?;
+        let size = parse_u32(&args.size, "size")?;
+        validate_range(address, size)?;
+        Ok(Job::Erase { address, size })
+    }
+
+    /// Check a dump range, and that its output file does not exist yet.
+    pub fn dump(args: &DumpArgs) -> Result<Job> {
+        let address = parse_u32(&args.address, "address")?;
+        let size = parse_u32(&args.size, "size")?;
+        validate_range(address, size)?;
+        if args
+            .output
+            .try_exists()
+            .with_context(|| format!("Failed to check {}", args.output.display()))?
+        {
+            bail!(
+                "Output {} already exists; choose a new file",
+                args.output.display()
+            );
+        }
+        Ok(Job::Dump {
+            address,
+            size,
+            output: args.output.clone(),
+        })
+    }
+
+    fn done_message(&self) -> &'static str {
+        match self {
+            Job::Flash { .. } => "Images were written",
+            Job::Image { .. } => "Image was written",
+            Job::Erase { .. } => "Erase completed",
+            Job::Dump { .. } => "Read completed",
+        }
+    }
+}
+
+/// The device work succeeded but the dump file could not be written.
+#[derive(Debug)]
+struct HostOutputError;
+impl std::fmt::Display for HostOutputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("read succeeded, but writing the output failed")
+    }
+}
+impl std::error::Error for HostOutputError {}
+
+fn run_job(session: &mut FlashSession, job: &Job) -> Result<()> {
+    match job {
+        Job::Flash { package, selection } => {
+            let plan = plan_selected_binpkg_images(package, selection)?;
+            for image in &plan {
+                let data = image
+                    .entry
+                    .data
+                    .as_deref()
+                    .expect("the package planner validates retained entry data");
+                let progress = progress_bar(data.len() as u64, image.target.tag);
+                let mut update = |completed, _total| progress.set_position(completed);
+                if let Err(error) = session.flash_image(image.target, data, Some(&mut update)) {
+                    progress.abandon_with_message(format!("{} FAILED", image.target.tag));
+                    return Err(error)
+                        .with_context(|| format!("Failed to flash {}", image.entry.name));
+                }
+                progress.finish_with_message(format!("{} done", image.target.tag));
+            }
+            log::info!("Flash complete: {} image(s)", plan.len());
+        }
+        Job::Image {
+            data,
+            label,
+            image_type,
+            storage,
+            address,
+        } => {
+            let progress = progress_bar(data.len() as u64, label);
+            let mut update = |completed, _total| progress.set_position(completed);
+            if let Err(error) = session.flash_image(
+                ImageTarget {
+                    image_type: *image_type,
+                    storage: *storage,
+                    address: *address,
+                    tag: label,
+                },
+                data,
+                Some(&mut update),
+            ) {
+                progress.abandon_with_message("image FAILED");
+                return Err(error);
+            }
+            progress.finish_with_message("image done");
+        }
+        Job::Erase { address, size } => {
+            let progress = progress_bar(*size as u64, "erase range");
+            let mut update = |completed, _total| progress.set_position(completed);
+            if let Err(error) = session.erase_with_progress(*address, *size, Some(&mut update)) {
+                progress.abandon_with_message("erase range FAILED");
+                return Err(error);
+            }
+            progress.finish_with_message("erase range done");
+        }
+        Job::Dump {
+            address,
+            size,
+            output,
+        } => {
+            let data = session.read(*address, *size)?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(output)
+                .and_then(|mut file| file.write_all(&data).map(|()| file))
+                .with_context(|| {
+                    format!(
+                        "Failed to write {} (existing files are not overwritten)",
+                        output.display()
+                    )
+                })
+                .context(HostOutputError)?;
+            file.flush().context(HostOutputError)?;
+            log::info!("Wrote {} bytes to {}", size, output.display());
+        }
+    }
+    Ok(())
+}
+
+/// Run one command in its own AgentBoot session and reboot afterwards.
+///
+/// `start` connects to the device and loads AgentBoot. It receives the package
+/// being flashed, whose bundled settings belong in the transfer configuration.
+pub fn one_shot(
+    job: Job,
+    start: impl FnOnce(Option<&BinpkgResult>) -> Result<FlashSession>,
+) -> Result<()> {
+    let package = match &job {
+        Job::Flash { package, .. } => Some(package),
+        _ => {
+            eprintln!("{RAW_ADDRESS_WARNING}");
+            None
+        }
+    };
+    let mut session = start(package)?;
+    if let Err(error) = run_job(&mut session, &job) {
+        // Failed reads and erases already attempted a recovery reset, and a
+        // failed image write is left alone. A dump whose device read
+        // succeeded still needs its final reset.
+        if error.downcast_ref::<HostOutputError>().is_some() {
+            if let Err(reset_error) = session.finish_reset() {
+                return Err(error).context(format!(
+                    "the recovery device reset also failed: {reset_error:#}"
+                ));
+            }
+        }
+        return Err(error);
+    }
+    session
+        .finish_reset()
+        .with_context(|| format!("{}, but the final device reset failed", job.done_message()))
+}
+
+enum LineSource {
+    Editor(rustyline::DefaultEditor),
+    Reader(Box<dyn std::io::BufRead>),
+}
+
+impl LineSource {
+    /// Next line, or None at end of input, Ctrl-D or Ctrl-C.
+    fn next_line(&mut self, prompt: &str) -> Result<Option<String>> {
+        match self {
+            LineSource::Editor(editor) => match editor.readline(&format!("{prompt} ")) {
+                Ok(line) => {
+                    let _ = editor.add_history_entry(line.as_str());
+                    Ok(Some(line))
+                }
+                Err(
+                    rustyline::error::ReadlineError::Eof
+                    | rustyline::error::ReadlineError::Interrupted,
+                ) => Ok(None),
+                Err(error) => Err(error).context("failed to read a shell line"),
+            },
+            LineSource::Reader(reader) => {
+                let mut line = String::new();
+                if reader
+                    .read_line(&mut line)
+                    .context("failed to read a shell line")?
+                    == 0
+                {
+                    return Ok(None);
+                }
+                Ok(Some(line))
+            }
+        }
+    }
+}
+
+fn parse_shell_line(
+    prompt: &'static str,
+    words: &[String],
+) -> std::result::Result<ShellLine, clap::Error> {
+    let matches = ShellLine::command()
+        .name(prompt)
+        .try_get_matches_from(words)?;
+    ShellLine::from_arg_matches(&matches)
+}
+
+/// Parse and run one shell line. Ok(false) means the user asked to exit.
+fn run_shell_line(
+    session: &mut FlashSession,
+    prompt: &'static str,
+    words: &[String],
+) -> Result<bool> {
+    let line = match parse_shell_line(prompt, words) {
+        Ok(line) => line,
+        Err(error) => {
+            use clap::error::ErrorKind;
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) {
+                let _ = error.print();
+                return Ok(true);
+            }
+            let message = error.render().to_string();
+            bail!(
+                "{}",
+                message
+                    .strip_prefix("error: ")
+                    .unwrap_or(&message)
+                    .trim_end()
+            );
+        }
+    };
+    let job = match line.command {
+        ShellCommand::Exit => return Ok(false),
+        ShellCommand::Inspect { file } => {
+            print!("{}", inspect(&load_package(&file)?));
+            return Ok(true);
+        }
+        ShellCommand::Flash(args) => Job::flash(&args)?,
+        ShellCommand::FlashImage(args) => Job::image(&args)?,
+        ShellCommand::Erase(args) => Job::erase(&args)?,
+        ShellCommand::Dump(args) => Job::dump(&args)?,
+    };
+    run_job(session, &job)?;
+    Ok(true)
+}
+
+/// Load AgentBoot once, run commands from a prompt, stdin or a script, then
+/// boot the normal firmware. `start` connects to the device and loads AgentBoot.
+pub fn shell(
+    prompt: &'static str,
+    script: Option<&Path>,
+    start: impl FnOnce() -> Result<FlashSession>,
+) -> Result<()> {
+    let mut source = match script {
+        Some(path) => LineSource::Reader(Box::new(std::io::BufReader::new(
+            fs::File::open(path).with_context(|| format!("Failed to open {}", path.display()))?,
+        ))),
+        None if std::io::stdin().is_terminal() => LineSource::Editor(
+            rustyline::DefaultEditor::new().context("failed to start the line editor")?,
+        ),
+        None => LineSource::Reader(Box::new(std::io::BufReader::new(std::io::stdin()))),
+    };
+    let interactive = matches!(source, LineSource::Editor(_));
+
+    eprintln!("{RAW_ADDRESS_WARNING}");
+    let mut session = start()?;
+    session.set_recovery_reset(false);
+    if interactive {
+        eprintln!("AgentBoot is running. Type `help` for commands; `exit` or Ctrl-D boots the normal firmware.");
+    }
+
+    let mut line_number = 0;
+    let outcome = loop {
+        let line = match source.next_line(prompt) {
+            Ok(Some(line)) => line,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error),
+        };
+        line_number += 1;
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let result = match shlex::split(line) {
+            Some(words) => run_shell_line(&mut session, prompt, &words),
+            None => Err(anyhow::anyhow!("unbalanced quotes")),
+        };
+        match result {
+            Ok(true) => {}
+            Ok(false) => break Ok(()),
+            Err(error) => {
+                if !session.is_responsive() {
+                    return Err(error).context(
+                        "AgentBoot stopped answering; leaving the shell without booting the firmware",
+                    );
+                }
+                if !interactive {
+                    break Err(error)
+                        .with_context(|| format!("shell stopped at line {line_number}"));
+                }
+                eprintln!("error: {error:#}");
+            }
+        }
+    };
+
+    eprintln!("Leaving AgentBoot; booting the normal firmware.");
+    let reset = session
+        .finish_reset()
+        .context("failed to boot the normal firmware");
+    outcome.and(reset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_selection_forms_class_unions_or_exact_entries() {
+        assert_eq!(
+            package_selection(&SelectionArgs::default()),
+            EntrySelection::All
+        );
+        assert_eq!(
+            package_selection(&SelectionArgs {
+                class: vec![FirmwareClass::Ap, FirmwareClass::Cp, FirmwareClass::Ap],
+                ..Default::default()
+            }),
+            EntrySelection::Classes(PackageSelection {
+                bootloader: false,
+                ap: true,
+                cp: true,
+                pkgflx: false
+            })
+        );
+        assert_eq!(
+            package_selection(&SelectionArgs {
+                entry: vec!["exact".into()],
+                entry_index: vec![3],
+                ..Default::default()
+            }),
+            EntrySelection::Entries {
+                names: vec!["exact".into()],
+                indices: vec![3]
+            }
+        );
+    }
+    #[test]
+    fn raw_ranges_reject_zero_and_overflow_before_device_io() {
+        assert!(validate_range(0, 0).is_err());
+        assert!(validate_range(u32::MAX, 2).is_err());
+        assert!(validate_range(u32::MAX, 1).is_ok());
+    }
+
+    #[test]
+    fn shell_help_shows_the_callers_prompt() {
+        let help = parse_shell_line("tool>", &["--help".into()]).unwrap_err();
+        assert!(help.to_string().contains("Usage: tool> <COMMAND>"));
+        assert!(parse_shell_line("tool>", &["exit".into()]).is_ok());
+    }
+}

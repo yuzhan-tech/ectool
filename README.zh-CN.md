@@ -174,6 +174,10 @@ ectool unilog --decode capture.bin --comdb /path/to/comdb.txt
 
 crate 根 API 保留由调用者选定的串口，以及 DLBOOT/AgentBoot 同步、传输、
 内存读取、擦除和显式/恢复复位。`FlashSession::start` 及其同步行为未修改。
+命令行工具可以通过 `ectool::commands`（`cli` 特性）复用 `inspect`、`flash`、`flash-image`、
+`erase`、`dump` 和 `shell` 命令：参数、检查和输出与 ectool 一致，由调用方提供打开传输并启动
+`FlashSession` 的函数。
+
 仅需烧录核心时设置 `default-features = false`。包 API 新增类别判断和准确名称/
 索引选择，`PackageSelection` 新增 `pkgflx` 字段。设备特定的运行时描述符、
 端口适配器和产品配置属于上层调用者，不包含在通用串口烧录和日志核心中。

@@ -1,7 +1,8 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use ectool::commands::{
+    DumpArgs, EraseArgs, FlashArgs, FlashImageArgs, RAW_ADDRESS_WARNING, SHELL_HELP,
+};
 use std::path::PathBuf;
-
-pub const RAW_ADDRESS_WARNING: &str = "WARNING: Addresses are passed unchanged and validated only by the agent. Erase and dump use memory-mapped addresses (main flash at 0x00800000); the address alone selects the flash.";
 
 #[derive(Parser)]
 #[command(
@@ -21,45 +22,6 @@ pub struct Cli {
 pub enum Transport {
     Usb,
     Uart,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum FirmwareClass {
-    Bl,
-    Ap,
-    Cp,
-    Pkgflx,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum ImageType {
-    Bootloader,
-    Ap,
-    Cp,
-    FlexFile,
-}
-impl From<ImageType> for ectool::ImageKind {
-    fn from(value: ImageType) -> Self {
-        match value {
-            ImageType::Bootloader => Self::Bootloader,
-            ImageType::Ap => Self::Ap,
-            ImageType::Cp => Self::Cp,
-            ImageType::FlexFile => Self::FlexFile,
-        }
-    }
-}
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum Storage {
-    ApFlash,
-    CpFlash,
-}
-impl From<Storage> for ectool::FlashStorage {
-    fn from(value: Storage) -> Self {
-        match value {
-            Storage::ApFlash => Self::ApFlash,
-            Storage::CpFlash => Self::CpFlash,
-        }
-    }
 }
 
 #[derive(Args)]
@@ -89,69 +51,6 @@ pub struct AtArgs {
     /// Baud rate for --at-port
     #[arg(long, default_value_t = 115200)]
     pub at_baud: u32,
-}
-
-#[derive(Args)]
-pub struct FlashArgs {
-    /// Firmware package, identified by validated contents rather than suffix
-    pub file: PathBuf,
-    #[command(flatten)]
-    pub selection: SelectionArgs,
-}
-
-#[derive(Args)]
-pub struct FlashImageArgs {
-    pub file: PathBuf,
-    /// Acknowledge raw-write risks (required)
-    #[arg(long = "unsafe", required = true)]
-    pub unsafe_ack: bool,
-    #[arg(long, value_enum)]
-    pub image_type: ImageType,
-    #[arg(long, value_enum)]
-    pub storage: Storage,
-    /// Address passed unchanged to the image header
-    #[arg(long)]
-    pub address: String,
-}
-
-#[derive(Args)]
-pub struct EraseArgs {
-    /// Acknowledge raw-erase risks (required)
-    #[arg(long = "unsafe", required = true)]
-    pub unsafe_ack: bool,
-    /// Memory-mapped, 4 KiB-aligned start address (flash starts at 0x00800000)
-    #[arg(long)]
-    pub address: String,
-    #[arg(long)]
-    pub size: String,
-}
-
-#[derive(Args)]
-pub struct DumpArgs {
-    /// Memory-mapped bus address (flash starts at 0x00800000)
-    #[arg(long)]
-    pub address: String,
-    #[arg(long)]
-    pub size: String,
-    /// New output file; an existing file is never overwritten
-    #[arg(short, long)]
-    pub output: PathBuf,
-}
-
-#[derive(Args, Default)]
-pub struct SelectionArgs {
-    /// Exact, case-sensitive package entry names (repeat or comma-separated)
-    #[arg(long, value_delimiter = ',', conflicts_with_all = ["class", "interactive"])]
-    pub entry: Vec<String>,
-    /// Stable zero-based entry indices shown by inspect (repeat or comma-separated)
-    #[arg(long, value_delimiter = ',', conflicts_with_all = ["class", "interactive"])]
-    pub entry_index: Vec<usize>,
-    /// Firmware classes to include (repeat or comma-separated)
-    #[arg(long, value_enum, value_delimiter = ',', conflicts_with_all = ["entry", "entry_index", "interactive"])]
-    pub class: Vec<FirmwareClass>,
-    /// Terminal checkbox selector, followed by plan review and confirmation
-    #[arg(long, conflicts_with_all = ["entry", "entry_index", "class"])]
-    pub interactive: bool,
 }
 
 #[derive(Subcommand)]
@@ -258,45 +157,11 @@ pub enum Commands {
     },
 }
 
-pub const SHELL_HELP: &str = "Each line takes the same syntax as the one-shot command, without the port and AgentBoot options: flash, flash-image, erase, dump, inspect. Raw writes and erases still need --unsafe. `help` lists commands; `exit`, Ctrl-D or Ctrl-C leaves AgentBoot and boots the normal firmware. A failed command reports its error and keeps AgentBoot running. With --script or piped input, the shell stops at the first failure.";
-
-/// One line typed into `ectool shell`.
-#[derive(Parser)]
-#[command(
-    name = "ectool>",
-    about = "Commands run on the loaded AgentBoot",
-    no_binary_name = true,
-    disable_version_flag = true
-)]
-pub struct ShellLine {
-    #[command(subcommand)]
-    pub command: ShellCommand,
-}
-
-#[derive(Subcommand)]
-pub enum ShellCommand {
-    /// Validate a package and list every entry, including metadata
-    Inspect { file: PathBuf },
-    /// Flash supported package firmware
-    Flash(FlashArgs),
-    /// Write a standalone image using explicit protocol image type and storage
-    #[command(after_long_help = RAW_ADDRESS_WARNING)]
-    FlashImage(FlashImageArgs),
-    /// Erase a raw range with the address passed unchanged
-    #[command(after_long_help = RAW_ADDRESS_WARNING)]
-    Erase(EraseArgs),
-    /// Dump memory-mapped bytes (flash, RAM) through AgentBoot
-    #[command(after_long_help = RAW_ADDRESS_WARNING)]
-    Dump(DumpArgs),
-    /// Leave AgentBoot and boot the normal firmware
-    #[command(alias = "quit")]
-    Exit,
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Commands, ShellCommand, ShellLine};
+    use super::{Cli, Commands};
     use clap::{CommandFactory, Parser};
+    use ectool::commands::{ShellCommand, ShellLine};
     use ectool::unilog::ComdbVersionCheck;
 
     #[test]

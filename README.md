@@ -243,6 +243,11 @@ Sessions do not reconnect or restart an interrupted flash. Dropping a session
 performs no I/O; failed image writes do not automatically reset. Failed diagnostic
 reads/erases retain their existing recovery-reset behavior.
 
+Command-line tools can reuse the `inspect`, `flash`, `flash-image`, `erase`, `dump`
+and `shell` commands from `ectool::commands` (feature `cli`): arguments, checks and
+output are the same as ectool's, and the caller supplies a function that opens its
+transport and starts the `FlashSession`.
+
 Use `default-features = false` for flashing without CLI/UniLog. Package APIs expose
 classification, exact/index selection, and planning; `PackageSelection` includes
 `pkgflx`. Device-specific descriptors, port adapters, and product profiles belong
