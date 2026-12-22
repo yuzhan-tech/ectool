@@ -52,6 +52,16 @@ fn select_port_type(requested: Option<Transport>, port: &DownloadPort) -> PortTy
     selected
 }
 
+/// The transport to enter download mode for, chosen before the reset. A port
+/// that does not exist yet is a USB download port that the reset will create.
+fn reset_port_type(requested: Option<Transport>, existing: Option<&DownloadPort>) -> PortType {
+    match (requested, existing) {
+        (Some(transport), _) => port_type(transport),
+        (None, Some(port)) => port.inferred_port_type(),
+        (None, None) => PortType::Usb,
+    }
+}
+
 fn load_package(path: &Path) -> Result<BinpkgResult> {
     let data = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
     parse_binpkg(&data, true).with_context(|| format!("Failed to parse {}", path.display()))
@@ -73,10 +83,13 @@ fn prepare_download_port(
 
     if !verified_usb_boot {
         if let Some((at_port, at_baud)) = at_port {
-            ectool::serial::at::enter_download_mode(at_port, at_baud)?;
+            match reset_port_type(args.transport, existing.as_ref()) {
+                PortType::Usb => ectool::serial::at::enter_download_mode(at_port, at_baud)?,
+                PortType::Uart => ectool::serial::at::enter_uart_download_mode(at_port, at_baud)?,
+            }
         } else if existing.is_none() {
             log::info!(
-                "Waiting for download mode. Use the BOOT pin, or pass --at-port to send AT+ECRST=delay,99"
+                "Waiting for download mode. Use the BOOT pin, or pass --at-port to send AT+ECRST"
             );
         }
     }
@@ -794,6 +807,21 @@ mod tests {
         assert_eq!(select_port_type(uart, &port(true)), PortType::Uart);
         let usb = Some(Transport::Usb);
         assert_eq!(select_port_type(usb, &port(false)), PortType::Usb);
+    }
+
+    #[test]
+    fn reset_targets_uart_only_for_a_present_or_requested_uart_port() {
+        let adapter = DownloadPort {
+            name: "adapter".to_string(),
+            verified_usb_download: false,
+        };
+        assert_eq!(reset_port_type(None, None), PortType::Usb);
+        assert_eq!(reset_port_type(None, Some(&adapter)), PortType::Uart);
+        assert_eq!(
+            reset_port_type(Some(Transport::Usb), Some(&adapter)),
+            PortType::Usb
+        );
+        assert_eq!(reset_port_type(Some(Transport::Uart), None), PortType::Uart);
     }
 
     #[test]

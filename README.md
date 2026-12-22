@@ -89,8 +89,9 @@ nothing stops before opening the port. Noninteractive package flashing shows
 the plan and proceeds without an additional prompt.
 
 To enter download mode from running firmware, pass an explicit `--at-port`.
-The existing narrow control sends `AT+ECRST=delay,99`; there is no general `at`
-convenience command. When multiple download devices exist, pass `--port`.
+The existing narrow control sends `AT+ECRST=delay,599` for USB or
+`AT+ECRST=delay,650` for UART; there is no general `at` convenience command.
+When multiple download devices exist, pass `--port`.
 UART always requires an explicit `--port` and a matching UART AgentBoot:
 
 ```sh

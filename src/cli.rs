@@ -83,7 +83,7 @@ pub struct DownloadArgs {
 
 #[derive(Args)]
 pub struct AtArgs {
-    /// Explicit AT serial port used to send AT+ECRST=delay,99
+    /// Explicit AT serial port used to send AT+ECRST=delay,599 (USB) or delay,650 (UART)
     #[arg(long)]
     pub at_port: Option<String>,
     /// Baud rate for --at-port

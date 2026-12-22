@@ -72,7 +72,8 @@ PKGFLX 是通用 EigenComm FlexFile 类别。嵌入的 JSON/INI 和已知配置�
 终端。元数据不进入复选框列表；拒绝确认、取消或全部取消勾选，都会在打开端口前
 停止。非交互烧录显示计划后直接执行。
 
-现有 `flash --at-port PORT` 仅发送下载模式命令 `AT+ECRST=delay,99`，
+现有 `flash --at-port PORT` 仅发送下载模式命令：
+USB 使用 `AT+ECRST=delay,599`，UART 使用 `AT+ECRST=delay,650`。
 没有通用的 `ectool at` 命令。连接多个下载设备时用 `--port` 指定。
 UART 必须指定端口和匹配的 UART AgentBoot：
 
