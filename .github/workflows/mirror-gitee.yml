@@ -25,6 +25,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          # On a tag push, checking out the tag itself would replace the
+          # annotated tag with a lightweight one, which would then be mirrored.
+          ref: main
           fetch-depth: 0
           persist-credentials: false
 
