@@ -72,6 +72,9 @@ clash, ignoring case, all get `_INDEX` appended. If any output file exists, the
 command fails without writing anything; pass `--overwrite` to replace existing
 files. The package itself is never overwritten.
 
+`--entry` and `--entry-index` can be shortened to `-e` and `-x` here and in `flash`,
+`flash --interactive` to `-i`, and `--agentboot` to `-g` in every command that takes it.
+
 ```sh
 # Default: all supported BL/AP/CP/PKGFLX firmware, in original package order
 ectool flash firmware.hbinpkg --agentboot /path/to/agentboot_usb.bin

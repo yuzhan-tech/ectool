@@ -33,7 +33,7 @@ pub struct DownloadArgs {
     #[arg(short = 't', long, value_enum)]
     pub transport: Option<Transport>,
     /// Vendor agentboot.bin matching this chip and transport
-    #[arg(long)]
+    #[arg(short = 'g', long)]
     pub agentboot: PathBuf,
     /// Baud rate requested when starting agentboot
     #[arg(long)]
@@ -285,6 +285,30 @@ mod tests {
             assert!(parse(extra).is_err());
         }
         assert!(ShellLine::try_parse_from(["extract", "package", "--entry", "ap"]).is_ok());
+    }
+
+    #[test]
+    fn short_options_select_entries_and_agentboot() {
+        let cli = Cli::try_parse_from([
+            "ectool", "flash", "pkg", "-e", "ap,cp", "-x", "2", "-g", "a",
+        ])
+        .unwrap();
+        if let Commands::Flash { args, download, .. } = cli.command {
+            assert_eq!(args.selection.entry, ["ap", "cp"]);
+            assert_eq!(args.selection.entry_index, [2]);
+            assert_eq!(download.agentboot.to_str(), Some("a"));
+        } else {
+            panic!("expected flash");
+        }
+        let cli = Cli::try_parse_from(["ectool", "flash", "pkg", "-i", "-g", "a"]).unwrap();
+        assert!(matches!(cli.command, Commands::Flash { args, .. } if args.selection.interactive));
+        let cli = Cli::try_parse_from(["ectool", "extract", "pkg", "-e", "ap", "-x", "2"]).unwrap();
+        if let Commands::Extract(args) = cli.command {
+            assert_eq!(args.entry, ["ap"]);
+            assert_eq!(args.entry_index, [2]);
+        } else {
+            panic!("expected extract");
+        }
     }
 
     #[test]

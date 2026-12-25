@@ -65,10 +65,10 @@ pub struct ExtractArgs {
     /// Firmware package, identified by validated contents rather than suffix
     pub file: PathBuf,
     /// Exact, case-sensitive package entry names (repeat or comma-separated)
-    #[arg(long, value_delimiter = ',', required_unless_present_any = ["entry_index", "all_entries"])]
+    #[arg(short, long, value_delimiter = ',', required_unless_present_any = ["entry_index", "all_entries"])]
     pub entry: Vec<String>,
     /// Stable zero-based entry indices shown by inspect (repeat or comma-separated)
-    #[arg(long, value_delimiter = ',')]
+    #[arg(short = 'x', long, value_delimiter = ',')]
     pub entry_index: Vec<usize>,
     /// Extract every entry, including metadata
     #[arg(short, long, conflicts_with_all = ["entry", "entry_index", "output"])]
@@ -132,16 +132,16 @@ pub struct DumpArgs {
 #[derive(Debug, Args, Default)]
 pub struct SelectionArgs {
     /// Exact, case-sensitive package entry names (repeat or comma-separated)
-    #[arg(long, value_delimiter = ',', conflicts_with_all = ["class", "interactive"])]
+    #[arg(short, long, value_delimiter = ',', conflicts_with_all = ["class", "interactive"])]
     pub entry: Vec<String>,
     /// Stable zero-based entry indices shown by inspect (repeat or comma-separated)
-    #[arg(long, value_delimiter = ',', conflicts_with_all = ["class", "interactive"])]
+    #[arg(short = 'x', long, value_delimiter = ',', conflicts_with_all = ["class", "interactive"])]
     pub entry_index: Vec<usize>,
     /// Firmware classes to include (repeat or comma-separated)
     #[arg(long, value_enum, value_delimiter = ',', conflicts_with_all = ["entry", "entry_index", "interactive"])]
     pub class: Vec<FirmwareClass>,
     /// Terminal checkbox selector, followed by plan review and confirmation
-    #[arg(long, conflicts_with_all = ["entry", "entry_index", "class"])]
+    #[arg(short, long, conflicts_with_all = ["entry", "entry_index", "class"])]
     pub interactive: bool,
 }
 

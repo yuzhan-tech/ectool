@@ -59,6 +59,10 @@ BL/AP/CP/PKGFLX 固件以 `.bin` 结尾，其他条目不添加后缀。文件�
 都会追加 `_索引`。只要有任一输出文件已存在，命令就会失败且不写入任何文件；使用
 `--overwrite` 可替换已有文件。固件包本身不会被覆盖。
 
+`--entry` 和 `--entry-index` 在此命令和 `flash` 中可简写为 `-e` 和 `-x`；
+`flash --interactive` 可简写为 `-i`；
+`--agentboot` 在所有需要它的命令中可简写为 `-g`。
+
 ```sh
 # 默认按包内顺序烧录所有受支持的 BL/AP/CP/PKGFLX 固件
 ectool flash firmware.hbinpkg --agentboot /path/to/agentboot_usb.bin
