@@ -199,6 +199,17 @@ crate 根 API 保留由调用者选定的串口，以及 DLBOOT/AgentBoot 同步
 `erase`、`dump` 和 `shell` 命令：参数、检查和输出与 ectool 一致，由调用方提供打开传输并启动
 `FlashSession` 的函数。
 
+使用自有包格式的工具可以改用 `extract_with`、`Job::flash_with` 和 `shell_with`，传入
+自己的加载函数（`Fn(&Path) -> Result<BinpkgResult>`，须保留条目数据），代替严格的
+`load_package`。在 shell 中，每条 `inspect`、`extract` 和 `flash` 命令都用它读取包：
+
+```rust,ignore
+shell_with("tool>", script, |path| my_format::load(path), || start_session())?;
+```
+
+选择、规划以及大小/重叠检查都针对加载函数返回的结果执行，用户指定的原文件仍然不会被
+覆盖。只有 `load_package` 会检查载荷哈希，因此加载函数须自行验证其格式。
+
 仅需烧录核心时设置 `default-features = false`。包 API 新增类别判断和准确名称/
 索引选择，`PackageSelection` 新增 `pkgflx` 字段。设备特定的运行时描述符、
 端口适配器和产品配置属于上层调用者，不包含在通用串口烧录和日志核心中。

@@ -271,6 +271,19 @@ Command-line tools can reuse the `inspect`, `extract`, `flash`, `flash-image`,
 output are the same as ectool's, and the caller supplies a function that opens its
 transport and starts the `FlashSession`.
 
+Tools with their own package formats use `extract_with`, `Job::flash_with` and
+`shell_with`, which take a loader (`Fn(&Path) -> Result<BinpkgResult>`, with entry data
+retained) in place of the strict `load_package`. In the shell it reads the package of
+every `inspect`, `extract` and `flash` line:
+
+```rust,ignore
+shell_with("tool>", script, |path| my_format::load(path), || start_session())?;
+```
+
+Selection, planning and size/overlap checks run on what the loader returns, and the
+file named by the user is still never overwritten. Payload hashes are only checked by
+`load_package`, so a loader must validate its own format.
+
 Use `default-features = false` for flashing without CLI/UniLog. Package APIs expose
 classification, exact/index selection, and planning; `PackageSelection` includes
 `pkgflx`. Device-specific descriptors, port adapters, and product profiles belong

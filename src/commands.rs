@@ -4,7 +4,28 @@
 //! its device handling: callers pass a function that opens their own transport
 //! and returns a started [`FlashSession`]. Results are printed to stdout, and
 //! warnings and progress to stderr.
-use crate::package::plan::unique_entry_index;
+//!
+//! Packages are read with [`load_package`]. A tool with its own package formats
+//! passes a loader to [`extract_with`], [`Job::flash_with`] and [`shell_with`]
+//! instead: it gets the path the user typed and returns the package with entry
+//! data retained. Selection, planning and overwrite checks run on that result,
+//! but payload hashes are only checked by [`load_package`]. Loader errors are
+//! reported unchanged, so they should name the file.
+//!
+//! ```no_run
+//! use ectool::{commands::shell_with, BinpkgResult, FlashSession};
+//! use std::path::Path;
+//!
+//! fn load(path: &Path) -> anyhow::Result<BinpkgResult> {
+//!     // Unpack or repair the caller's own format here.
+//!     ectool::commands::load_package(path)
+//! }
+//!
+//! fn run(start: impl FnOnce() -> anyhow::Result<FlashSession>) -> anyhow::Result<()> {
+//!     shell_with("tool>", None, load, start)
+//! }
+//! ```
+use crate::package::plan::{entry_payload, unique_entry_index};
 use crate::{
     binpkg_entry_target, entry_class, parse_binpkg, plan_selected_binpkg_images, BinpkgResult,
     EntryClass, EntrySelection, FlashSession, FlashStorage, ImageTarget, PackageSelection,
@@ -408,7 +429,16 @@ fn output_names(package: &BinpkgResult, indices: &BTreeSet<usize>) -> Vec<String
 /// Nothing is written if any selection is invalid, or if any output exists and
 /// `overwrite` is not set. The package itself is never overwritten.
 pub fn extract(args: &ExtractArgs) -> Result<()> {
-    let package = load_package(&args.file)?;
+    extract_with(args, load_package)
+}
+
+/// [`extract`], reading the package with `load`. The file the user named is
+/// never overwritten, whatever `load` reads.
+pub fn extract_with(
+    args: &ExtractArgs,
+    load: impl FnOnce(&Path) -> Result<BinpkgResult>,
+) -> Result<()> {
+    let package = load(&args.file)?;
     let mut indices = BTreeSet::new();
     if args.all_entries {
         indices.extend(0..package.entries.len());
@@ -424,6 +454,10 @@ pub fn extract(args: &ExtractArgs) -> Result<()> {
     if indices.is_empty() {
         bail!("no package entries to extract");
     }
+    let payloads = indices
+        .iter()
+        .map(|&index| entry_payload(&package.entries[index]))
+        .collect::<Result<Vec<_>>>()?;
     let outputs: Vec<PathBuf> = match &args.output {
         Some(_) if indices.len() > 1 => {
             bail!("--output supports a single entry; omit it to name files after their entries")
@@ -443,12 +477,7 @@ pub fn extract(args: &ExtractArgs) -> Result<()> {
             bail!("Output {} is the package being read", output.display());
         }
     }
-    for (index, output) in indices.into_iter().zip(&outputs) {
-        let entry = &package.entries[index];
-        let data = entry
-            .data
-            .as_deref()
-            .expect("load_package retains entry data");
+    for ((index, data), output) in indices.into_iter().zip(payloads).zip(&outputs) {
         if args.overwrite {
             fs::write(output, data)
                 .with_context(|| format!("Failed to write {}", output.display()))?;
@@ -457,7 +486,7 @@ pub fn extract(args: &ExtractArgs) -> Result<()> {
         }
         log::info!(
             "Wrote entry [{index}] {} ({} bytes) to {}",
-            entry.name,
+            package.entries[index].name,
             data.len(),
             output.display()
         );
@@ -586,7 +615,15 @@ impl Job {
     /// Validate a package and its selection, and show the plan. With
     /// `interactive`, also ask for the entries and a confirmation.
     pub fn flash(args: &FlashArgs) -> Result<Job> {
-        let package = load_package(&args.file)?;
+        Self::flash_with(args, load_package)
+    }
+
+    /// [`Job::flash`], reading the package with `load`.
+    pub fn flash_with(
+        args: &FlashArgs,
+        load: impl FnOnce(&Path) -> Result<BinpkgResult>,
+    ) -> Result<Job> {
+        let package = load(&args.file)?;
         report_unsupported(&package);
         let selection = if args.selection.interactive {
             interactive_selection(&package)?
@@ -822,6 +859,7 @@ fn run_shell_line(
     session: &mut FlashSession,
     prompt: &'static str,
     words: &[String],
+    load: &mut dyn FnMut(&Path) -> Result<BinpkgResult>,
 ) -> Result<bool> {
     let line = match parse_shell_line(prompt, words) {
         Ok(line) => line,
@@ -847,14 +885,14 @@ fn run_shell_line(
     let job = match line.command {
         ShellCommand::Exit => return Ok(false),
         ShellCommand::Inspect { file } => {
-            print!("{}", inspect(&load_package(&file)?));
+            print!("{}", inspect(&load(&file)?));
             return Ok(true);
         }
         ShellCommand::Extract(args) => {
-            extract(&args)?;
+            extract_with(&args, load)?;
             return Ok(true);
         }
-        ShellCommand::Flash(args) => Job::flash(&args)?,
+        ShellCommand::Flash(args) => Job::flash_with(&args, load)?,
         ShellCommand::FlashImage(args) => Job::image(&args)?,
         ShellCommand::Erase(args) => Job::erase(&args)?,
         ShellCommand::Dump(args) => Job::dump(&args)?,
@@ -868,6 +906,17 @@ fn run_shell_line(
 pub fn shell(
     prompt: &'static str,
     script: Option<&Path>,
+    start: impl FnOnce() -> Result<FlashSession>,
+) -> Result<()> {
+    shell_with(prompt, script, load_package, start)
+}
+
+/// [`shell`], reading the package of every `inspect`, `extract` and `flash`
+/// line with `load`.
+pub fn shell_with(
+    prompt: &'static str,
+    script: Option<&Path>,
+    mut load: impl FnMut(&Path) -> Result<BinpkgResult>,
     start: impl FnOnce() -> Result<FlashSession>,
 ) -> Result<()> {
     let mut source = match script {
@@ -901,7 +950,7 @@ pub fn shell(
             continue;
         }
         let result = match shlex::split(line) {
-            Some(words) => run_shell_line(&mut session, prompt, &words),
+            Some(words) => run_shell_line(&mut session, prompt, &words, &mut load),
             None => Err(anyhow::anyhow!("unbalanced quotes")),
         };
         match result {
@@ -932,6 +981,8 @@ pub fn shell(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flash::consts::{AIMG_IDENTIFIER, FLEX_IDENTIFIER, IMGH_IDENTIFIER};
+    use crate::flash::session::tests::{start_mock, MockState};
 
     #[test]
     fn cli_selection_forms_class_unions_or_exact_entries() {
@@ -1026,5 +1077,239 @@ mod tests {
         let help = parse_shell_line("tool>", &["--help".into()]).unwrap_err();
         assert!(help.to_string().contains("Usage: tool> <COMMAND>"));
         assert!(parse_shell_line("tool>", &["exit".into()]).is_ok());
+    }
+
+    fn fake_entry(name: &str, class: &str, addr: u32) -> crate::BinpkgEntry {
+        crate::BinpkgEntry {
+            name: name.into(),
+            image_type: class.into(),
+            addr,
+            flash_size: 4,
+            offset: 0,
+            image_size: 4,
+            hash: String::new(),
+            vt: 0,
+            vtsize: 0,
+            rsvd: 0,
+            pdata: 0,
+            data: Some(vec![1, 2, 3, 4]),
+        }
+    }
+
+    /// Accepts only files holding b"custom", which ectool itself rejects.
+    fn fake_load(path: &Path) -> Result<BinpkgResult> {
+        if fs::read(path)? != b"custom" {
+            bail!("fake loader refused {}", path.display());
+        }
+        Ok(BinpkgResult {
+            product_name: "fake".into(),
+            raw_header: vec![],
+            entries: vec![
+                fake_entry("app", "AP", 0x0088_0000),
+                fake_entry("script", "PKGFLX", 0x0090_0000),
+            ],
+        })
+    }
+
+    /// A directory with a file for `fake_load`, and that file's path.
+    fn custom_file() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("firmware.custom");
+        fs::write(&file, b"custom").unwrap();
+        (dir, file)
+    }
+
+    fn extract_script(file: &Path, output: &Path, overwrite: bool) -> ExtractArgs {
+        ExtractArgs {
+            file: file.into(),
+            entry: vec!["script".into()],
+            entry_index: vec![],
+            all_entries: false,
+            output: Some(output.into()),
+            overwrite,
+        }
+    }
+
+    #[test]
+    fn extract_uses_the_callers_loader_and_keeps_the_named_file() {
+        let (dir, file) = custom_file();
+        let output = dir.path().join("script.bin");
+        let args = extract_script(&file, &output, false);
+        assert!(extract(&args).is_err());
+        extract_with(&args, fake_load).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), [1, 2, 3, 4]);
+        let error = extract_with(&args, fake_load).unwrap_err();
+        assert!(error.to_string().contains("already exists"));
+
+        // Also through another spelling of the path.
+        for target in [file.clone(), dir.path().join(".").join("firmware.custom")] {
+            let error = extract_with(&extract_script(&file, &target, true), fake_load).unwrap_err();
+            assert!(error.to_string().contains("is the package being read"));
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"custom");
+
+        // A refused source leaves existing output alone.
+        fs::write(&file, b"other").unwrap();
+        fs::write(&output, b"kept").unwrap();
+        let error = extract_with(&extract_script(&file, &output, true), fake_load).unwrap_err();
+        assert!(error.to_string().starts_with("fake loader refused"));
+        assert_eq!(fs::read(&output).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn extract_rejects_bad_loaded_payloads_before_writing_anything() {
+        let (dir, file) = custom_file();
+        let output = dir.path().join("script.bin");
+        let args = extract_script(&file, &output, false);
+        for (data, message) in [(None, "has no data"), (Some(vec![1]), "declares 4 bytes")] {
+            let error = extract_with(&args, |path| {
+                let mut package = fake_load(path)?;
+                package.entries[1].data = data;
+                Ok(package)
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+            assert!(!output.exists());
+        }
+    }
+
+    #[test]
+    fn flash_job_plans_and_validates_what_the_callers_loader_returns() {
+        let (_dir, file) = custom_file();
+        let args = FlashArgs {
+            file: file.clone(),
+            selection: SelectionArgs::default(),
+        };
+        assert!(Job::flash(&args).is_err());
+        let Job::Flash { package, selection } = Job::flash_with(&args, fake_load).unwrap() else {
+            panic!("not a flash job");
+        };
+        assert_eq!(package.product_name, "fake");
+        assert_eq!(selection, EntrySelection::All);
+
+        let error_after = |change: fn(&mut BinpkgResult)| {
+            Job::flash_with(&args, |path| {
+                let mut package = fake_load(path)?;
+                change(&mut package);
+                Ok(package)
+            })
+            .err()
+            .unwrap()
+        };
+        for (change, message) in [
+            (
+                (|p| p.entries[1].addr = p.entries[0].addr) as fn(&mut BinpkgResult),
+                "overlapping",
+            ),
+            (|p| p.entries[1].data = None, "has no data"),
+            (|p| p.entries[1].image_size = 5, "declares 5 bytes"),
+            (|p| p.entries[1].flash_size = 3, "declared allocation"),
+            (|p| p.entries[1].image_type = "OTHER".into(), "unsupported"),
+        ] {
+            let error = format!("{:#}", error_after(change));
+            assert!(error.contains(message), "{error}");
+        }
+
+        fs::write(&file, b"other").unwrap();
+        let error = Job::flash_with(&args, fake_load).err().unwrap();
+        assert!(error.to_string().starts_with("fake loader refused"));
+    }
+
+    /// Run a shell script on a mock device. Returns the result, the paths the
+    /// loader was given, and the device state.
+    fn run_script(
+        dir: &Path,
+        lines: &str,
+    ) -> (
+        Result<()>,
+        Vec<PathBuf>,
+        std::sync::Arc<std::sync::Mutex<MockState>>,
+    ) {
+        let script = dir.join("script.txt");
+        fs::write(&script, lines).unwrap();
+        // Each flashed image selects its header, then its data.
+        let images = [
+            IMGH_IDENTIFIER,
+            AIMG_IDENTIFIER,
+            IMGH_IDENTIFIER,
+            FLEX_IDENTIFIER,
+        ];
+        let (session, state) = start_mock(crate::PortType::Usb, images, true, [true]);
+        let mut loaded = vec![];
+        let result = shell_with(
+            "tool>",
+            Some(&script),
+            |path| {
+                loaded.push(path.to_path_buf());
+                fake_load(path)
+            },
+            || Ok(session),
+        );
+        (result, loaded, state)
+    }
+
+    #[test]
+    fn every_shell_package_line_uses_the_callers_loader() {
+        let (dir, file) = custom_file();
+        let output = dir.path().join("script.bin");
+        let (result, loaded, state) = run_script(
+            dir.path(),
+            &format!(
+                "inspect '{0}'\nextract '{0}' -e script -o '{1}'\nflash '{0}'\n",
+                file.display(),
+                output.display()
+            ),
+        );
+        result.unwrap();
+        assert_eq!(loaded, vec![file; 3]);
+        assert_eq!(fs::read(&output).unwrap(), [1, 2, 3, 4]);
+        let state = state.lock().unwrap();
+        assert_eq!(state.burned_images(), 2);
+        assert_eq!(state.reset_count, 1);
+    }
+
+    #[test]
+    fn shell_lines_report_loader_errors_and_keep_the_named_file() {
+        let (dir, file) = custom_file();
+        let bad = dir.path().join("bad.custom");
+        fs::write(&bad, b"other").unwrap();
+        let output = dir.path().join("script.bin");
+        for (line, message) in [
+            (
+                format!("inspect '{}'", bad.display()),
+                "fake loader refused",
+            ),
+            (
+                format!("extract '{}' -a", bad.display()),
+                "fake loader refused",
+            ),
+            (format!("flash '{}'", bad.display()), "fake loader refused"),
+            (
+                format!(
+                    "extract '{0}' -e script -o '{0}' --overwrite",
+                    file.display()
+                ),
+                "is the package being read",
+            ),
+        ] {
+            let (result, loaded, state) = run_script(
+                dir.path(),
+                &format!(
+                    "{line}\nextract '{}' -e script -o '{}'\n",
+                    file.display(),
+                    output.display()
+                ),
+            );
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains("shell stopped at line 1"), "{error}");
+            assert!(error.contains(message), "{error}");
+            assert_eq!(loaded.len(), 1);
+            assert!(!output.exists());
+            assert_eq!(fs::read(&file).unwrap(), b"custom");
+            // The session was still usable, so the firmware was booted.
+            let state = state.lock().unwrap();
+            assert_eq!(state.burned_images(), 0);
+            assert_eq!(state.reset_count, 1);
+        }
     }
 }

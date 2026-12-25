@@ -142,6 +142,25 @@ pub(crate) fn unique_entry_index(package: &BinpkgResult, name: &str) -> Result<u
     }
 }
 
+/// Retained payload of an entry, checked against its declared size.
+pub(crate) fn entry_payload(entry: &BinpkgEntry) -> Result<&[u8]> {
+    let data = entry.data.as_deref().with_context(|| {
+        format!(
+            "selected package entry {} has no data; parse with data retained",
+            entry.name
+        )
+    })?;
+    if entry.image_size as usize != data.len() {
+        bail!(
+            "selected package entry {} declares {} bytes but contains {}",
+            entry.name,
+            entry.image_size,
+            data.len()
+        );
+    }
+    Ok(data)
+}
+
 /// Plan selected supported classes in package order.
 pub fn plan_binpkg_images(
     package: &BinpkgResult,
@@ -202,22 +221,9 @@ pub fn plan_selected_binpkg_images<'a>(
                 entry.name
             )
         })?;
-        let data = entry.data.as_deref().with_context(|| {
-            format!(
-                "selected package entry {} has no data; parse with data retained",
-                entry.name
-            )
-        })?;
+        let data = entry_payload(entry)?;
         if data.is_empty() {
             bail!("selected package entry {} is empty", entry.name);
-        }
-        if entry.image_size as usize != data.len() {
-            bail!(
-                "selected package entry {} declares {} bytes but contains {}",
-                entry.name,
-                entry.image_size,
-                data.len()
-            );
         }
         if entry.flash_size != 0 && entry.image_size > entry.flash_size {
             bail!(

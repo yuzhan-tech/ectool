@@ -272,7 +272,7 @@ fn reset_port(port: &mut dyn FlashTransport) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::flash::consts::{
         AGBT_IDENTIFIER, AIMG_IDENTIFIER, CMD_DATA_HEAD, CMD_DONE, CMD_DOWNLOAD_DATA,
@@ -288,7 +288,7 @@ mod tests {
     use std::time::Duration;
 
     #[derive(Default)]
-    struct MockState {
+    pub(crate) struct MockState {
         rx: VecDeque<u8>,
         tx: Vec<u8>,
         pending_handshake: Option<u32>,
@@ -300,7 +300,7 @@ mod tests {
         dlboot_done_count: usize,
         burn_status_ok: bool,
         reset_acks: VecDeque<bool>,
-        reset_count: usize,
+        pub(crate) reset_count: usize,
         baud_changes: Vec<u32>,
         requests: Vec<(u8, u8, Vec<u8>)>,
         // Scripted agent contract, independent of the host's block-size helper.
@@ -313,6 +313,14 @@ mod tests {
         agboot_sync_count: usize,
         fail_agboot_sync_from: Option<usize>,
         reject_preparation: bool,
+    }
+
+    impl MockState {
+        #[cfg(feature = "cli")]
+        pub(crate) fn burned_images(&self) -> usize {
+            let burns = self.lpc_commands.iter();
+            burns.filter(|&&command| command == LPC_BURN_ONE).count()
+        }
     }
 
     struct ProtocolMockPort {
@@ -635,7 +643,7 @@ mod tests {
         }
     }
 
-    fn start_mock(
+    pub(crate) fn start_mock(
         port_type: PortType,
         additional_selected_images: impl IntoIterator<Item = u32>,
         burn_status_ok: bool,
