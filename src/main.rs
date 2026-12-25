@@ -3,7 +3,7 @@ mod cli;
 use anyhow::{bail, Result};
 use clap::Parser;
 use cli::{AtArgs, Cli, Commands, DownloadArgs, Transport};
-use ectool::commands::{inspect, load_package, one_shot, read_agentboot, shell, Job};
+use ectool::commands::{extract, inspect, load_package, one_shot, read_agentboot, shell, Job};
 use ectool::{
     find_download_port_now, open_port, resolve_transfer_config, wait_for_download_port,
     AgentBootConfig, BinpkgResult, DownloadPort, FlashSession, PortType, TransferOverrides,
@@ -152,6 +152,7 @@ fn main() -> Result<()> {
             print!("{}", inspect(&load_package(&file)?));
             Ok(())
         }
+        Commands::Extract(args) => extract(&args),
         Commands::Flash { args, download, at } => one_shot(Job::flash(&args)?, |package| {
             start_session(&download, at_port(&at), package)
         }),

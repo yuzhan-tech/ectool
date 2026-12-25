@@ -52,6 +52,26 @@ flashability, storage, package address, resolved target, payload size, and
 **declared allocation**. It reports physical capacity as UNKNOWN. A resolved
 target describes the current software convention, not a hardware guarantee.
 
+Save entry payloads to files, selected by exact names, indices, or both:
+
+```sh
+ectool extract firmware.hbinpkg --entry ap_application --output app.bin
+ectool extract firmware.hbinpkg --entry ap_application,ap_updater --entry-index 0
+ectool extract firmware.hbinpkg --all-entries
+```
+
+Any entry can be extracted, including metadata and unsupported classes. The whole
+package is validated first, and duplicate names require `--entry-index` or
+`--all-entries` (`-a`). No device is needed.
+
+`--output` works with a single entry only. Without it, files are named after their
+entries in the current directory: BL/AP/CP/PKGFLX firmware ends in `.bin`, other
+entries get no added suffix. Characters that are invalid in file names become `_`,
+a blank name becomes the entry index, and extracted entries whose file names would
+clash, ignoring case, all get `_INDEX` appended. If any output file exists, the
+command fails without writing anything; pass `--overwrite` to replace existing
+files. The package itself is never overwritten.
+
 ```sh
 # Default: all supported BL/AP/CP/PKGFLX firmware, in original package order
 ectool flash firmware.hbinpkg --agentboot /path/to/agentboot_usb.bin
@@ -162,8 +182,8 @@ ectool> flash-image app.bin --unsafe --image-type ap --storage ap-flash --addres
 ectool> exit
 ```
 
-Lines accept `flash`, `flash-image`, `erase`, `dump`, `inspect`, `help` and
-`exit`. Raw writes and erases still need `--unsafe`. A failed command reports
+Lines accept `flash`, `flash-image`, `erase`, `dump`, `inspect`, `extract`,
+`help` and `exit`. Raw writes and erases still need `--unsafe`. A failed command reports
 its error and returns to the prompt with AgentBoot still running; if AgentBoot
 stops answering, the shell says so and exits. `exit`, Ctrl-D or Ctrl-C at the
 prompt leaves AgentBoot and boots the normal firmware.
@@ -243,8 +263,8 @@ Sessions do not reconnect or restart an interrupted flash. Dropping a session
 performs no I/O; failed image writes do not automatically reset. Failed diagnostic
 reads/erases retain their existing recovery-reset behavior.
 
-Command-line tools can reuse the `inspect`, `flash`, `flash-image`, `erase`, `dump`
-and `shell` commands from `ectool::commands` (feature `cli`): arguments, checks and
+Command-line tools can reuse the `inspect`, `extract`, `flash`, `flash-image`,
+`erase`, `dump` and `shell` commands from `ectool::commands` (feature `cli`): arguments, checks and
 output are the same as ectool's, and the caller supplies a function that opens its
 transport and starts the `FlashSession`.
 

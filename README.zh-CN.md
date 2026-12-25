@@ -42,6 +42,23 @@ ectool inspect firmware.hbinpkg
 包内地址、解析目标、数据大小和声明分配量。总容量明确显示 UNKNOWN；解析目标
 描述当前软件规则，不保证硬件映射正确。
 
+按准确名称、索引或两者的并集选择条目，将其数据保存为文件：
+
+```sh
+ectool extract firmware.hbinpkg --entry ap_application --output app.bin
+ectool extract firmware.hbinpkg --entry ap_application,ap_updater --entry-index 0
+ectool extract firmware.hbinpkg --all-entries
+```
+
+任何条目都可以提取，包括元数据和不受支持的类别。提取前会校验整个固件包；
+重名条目必须使用 `--entry-index` 或 `--all-entries`（`-a`）。该命令不需要连接设备。
+
+`--output` 只能用于单个条目。省略时，文件以条目名称命名并保存在当前目录：
+BL/AP/CP/PKGFLX 固件以 `.bin` 结尾，其他条目不添加后缀。文件名中的无效字符替换为
+`_`，空白名称改用条目索引；所提取条目的文件名冲突时（忽略大小写），所有冲突条目
+都会追加 `_索引`。只要有任一输出文件已存在，命令就会失败且不写入任何文件；使用
+`--overwrite` 可替换已有文件。固件包本身不会被覆盖。
+
 ```sh
 # 默认按包内顺序烧录所有受支持的 BL/AP/CP/PKGFLX 固件
 ectool flash firmware.hbinpkg --agentboot /path/to/agentboot_usb.bin
@@ -137,7 +154,7 @@ ectool> flash-image app.bin --unsafe --image-type ap --storage ap-flash --addres
 ectool> exit
 ```
 
-每行可用 `flash`、`flash-image`、`erase`、`dump`、`inspect`、`help` 和 `exit`。
+每行可用 `flash`、`flash-image`、`erase`、`dump`、`inspect`、`extract`、`help` 和 `exit`。
 底层写入和擦除仍需 `--unsafe`。命令失败时会报告错误并回到提示符，AgentBoot 保持
 运行；若 AgentBoot 不再响应，shell 会提示并退出。在提示符下输入 `exit`、按
 Ctrl-D 或 Ctrl-C 会退出 AgentBoot 并启动正常固件。
@@ -174,7 +191,7 @@ ectool unilog --decode capture.bin --comdb /path/to/comdb.txt
 
 crate 根 API 保留由调用者选定的串口，以及 DLBOOT/AgentBoot 同步、传输、
 内存读取、擦除和显式/恢复复位。`FlashSession::start` 及其同步行为未修改。
-命令行工具可以通过 `ectool::commands`（`cli` 特性）复用 `inspect`、`flash`、`flash-image`、
+命令行工具可以通过 `ectool::commands`（`cli` 特性）复用 `inspect`、`extract`、`flash`、`flash-image`、
 `erase`、`dump` 和 `shell` 命令：参数、检查和输出与 ectool 一致，由调用方提供打开传输并启动
 `FlashSession` 的函数。
 

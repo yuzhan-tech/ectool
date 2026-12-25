@@ -232,3 +232,126 @@ fn explicit_raw_write_warns_once_and_offline_unilog_accepts_the_new_flag() {
     let output = run(&["unilog", "--decode", empty.to_str().unwrap(), "--raw"]);
     assert!(output.status.success(), "{}", stderr(&output));
 }
+
+#[test]
+fn extract_saves_one_entry_of_any_class_without_overwriting() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("firmware");
+    let mut config = entry("config.json", "XPKGDCMN", 0);
+    config.data = Some(b"{}".to_vec());
+    rehash_entry(&mut config);
+    let mut second = entry("duplicate", "OTHER", 0);
+    second.data = Some(vec![5, 6, 7]);
+    rehash_entry(&mut second);
+    package(
+        &path,
+        vec![config, entry("duplicate", "AP", 0x880000), second],
+    );
+    let extract = |flags: &[&str], name: &str| {
+        let out = temp.path().join(name);
+        let mut args = vec!["extract", path.to_str().unwrap()];
+        args.extend(flags);
+        args.extend(["--output", out.to_str().unwrap()]);
+        (run(&args), out)
+    };
+
+    let (output, out) = extract(&["--entry", "config.json"], "config");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read(&out).unwrap(), b"{}");
+
+    let (output, out) = extract(&["--entry-index", "2"], "second");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read(&out).unwrap(), [5, 6, 7]);
+
+    for (flags, message) in [
+        (["--entry", "duplicate"], "duplicate package name"),
+        (["--entry", "CONFIG.json"], "no package entry named"),
+        (["--entry-index", "3"], "out of range"),
+    ] {
+        let (output, out) = extract(&flags, "failed");
+        assert!(!output.status.success());
+        assert!(stderr(&output).contains(message), "{}", stderr(&output));
+        assert!(!out.exists());
+    }
+
+    let (output, out) = extract(&["--entry-index", "1"], "config");
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("already exists"));
+    assert_eq!(fs::read(&out).unwrap(), b"{}");
+}
+
+#[test]
+fn extract_names_multiple_files_after_entries_and_writes_all_or_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    package(
+        &temp.path().join("firmware"),
+        vec![
+            entry("config.json", "XPKGDCMN", 0),
+            entry("app", "AP", 0x880000),
+            entry("dir/updater", "PKGFLX", 0xa58000),
+        ],
+    );
+    let extract = |dir: &str, flags: &[&str]| {
+        let dir = temp.path().join(dir);
+        fs::create_dir_all(&dir).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_ectool"))
+            .current_dir(&dir)
+            .args(["extract", "../firmware"])
+            .args(flags)
+            .output()
+            .unwrap();
+        let mut files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        (output, files)
+    };
+
+    let (output, files) = extract("all", &["--all-entries"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(files, ["app.bin", "config.json", "dir_updater.bin"]);
+    assert_eq!(
+        fs::read(temp.path().join("all/app.bin")).unwrap(),
+        [1, 2, 3, 4]
+    );
+
+    // Selecting the same entry by name and index extracts it once.
+    let (output, files) = extract(
+        "union",
+        &["--entry", "config.json,app", "--entry-index", "1"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(files, ["app.bin", "config.json"]);
+
+    let (output, files) = extract("output", &["--entry-index", "0,1", "-o", "out"]);
+    assert!(stderr(&output).contains("--output supports a single entry"));
+    assert!(files.is_empty());
+
+    fs::create_dir(temp.path().join("existing")).unwrap();
+    fs::write(temp.path().join("existing/app.bin"), b"keep").unwrap();
+    let (output, files) = extract("existing", &["--all-entries"]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("already exists; use --overwrite"));
+    assert_eq!(files, ["app.bin"]);
+    assert_eq!(
+        fs::read(temp.path().join("existing/app.bin")).unwrap(),
+        b"keep"
+    );
+
+    let (output, files) = extract("existing", &["-a", "--overwrite"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(files, ["app.bin", "config.json", "dir_updater.bin"]);
+    assert_eq!(
+        fs::read(temp.path().join("existing/app.bin")).unwrap(),
+        [1, 2, 3, 4]
+    );
+
+    let before = fs::read(temp.path().join("firmware")).unwrap();
+    let (output, _) = extract(
+        "source",
+        &["--entry", "app", "-o", "../firmware", "--overwrite"],
+    );
+    assert!(stderr(&output).contains("is the package being read"));
+    assert_eq!(fs::read(temp.path().join("firmware")).unwrap(), before);
+}

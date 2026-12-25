@@ -4,6 +4,7 @@
 //! its device handling: callers pass a function that opens their own transport
 //! and returns a started [`FlashSession`]. Results are printed to stdout, and
 //! warnings and progress to stderr.
+use crate::package::plan::unique_entry_index;
 use crate::{
     binpkg_entry_target, entry_class, parse_binpkg, plan_selected_binpkg_images, BinpkgResult,
     EntryClass, EntrySelection, FlashSession, FlashStorage, ImageTarget, PackageSelection,
@@ -13,6 +14,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use dialoguer::{theme::ColorfulTheme, Confirm, MultiSelect};
 use indicatif::{ProgressBar, ProgressStyle};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -56,6 +58,28 @@ impl From<Storage> for crate::FlashStorage {
             Storage::CpFlash => Self::CpFlash,
         }
     }
+}
+
+#[derive(Debug, Args)]
+pub struct ExtractArgs {
+    /// Firmware package, identified by validated contents rather than suffix
+    pub file: PathBuf,
+    /// Exact, case-sensitive package entry names (repeat or comma-separated)
+    #[arg(long, value_delimiter = ',', required_unless_present_any = ["entry_index", "all_entries"])]
+    pub entry: Vec<String>,
+    /// Stable zero-based entry indices shown by inspect (repeat or comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    pub entry_index: Vec<usize>,
+    /// Extract every entry, including metadata
+    #[arg(short, long, conflicts_with_all = ["entry", "entry_index", "output"])]
+    pub all_entries: bool,
+    /// Output file, for a single entry only [default: named after the entry, in
+    /// the current directory]
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+    /// Replace existing output files instead of failing
+    #[arg(long)]
+    pub overwrite: bool,
 }
 
 #[derive(Debug, Args)]
@@ -121,7 +145,7 @@ pub struct SelectionArgs {
     pub interactive: bool,
 }
 
-pub const SHELL_HELP: &str = "Each line takes the same syntax as the one-shot command, without the connection and AgentBoot options: flash, flash-image, erase, dump, inspect. Raw writes and erases still need --unsafe. `help` lists commands; `exit`, Ctrl-D or Ctrl-C leaves AgentBoot and boots the normal firmware. A failed command reports its error and keeps AgentBoot running. With --script or piped input, the shell stops at the first failure.";
+pub const SHELL_HELP: &str = "Each line takes the same syntax as the one-shot command, without the connection and AgentBoot options: flash, flash-image, erase, dump, inspect, extract. Raw writes and erases still need --unsafe. `help` lists commands; `exit`, Ctrl-D or Ctrl-C leaves AgentBoot and boots the normal firmware. A failed command reports its error and keeps AgentBoot running. With --script or piped input, the shell stops at the first failure.";
 
 /// One line typed into the shell.
 #[derive(Debug, Parser)]
@@ -140,6 +164,8 @@ pub struct ShellLine {
 pub enum ShellCommand {
     /// Validate a package and list every entry, including metadata
     Inspect { file: PathBuf },
+    /// Save package entries, including metadata, to files
+    Extract(ExtractArgs),
     /// Flash supported package firmware
     Flash(FlashArgs),
     /// Write a standalone image using explicit protocol image type and storage
@@ -296,6 +322,147 @@ pub fn inspect(package: &BinpkgResult) -> String {
         package.product_name,
         table(&rows)
     )
+}
+
+/// Refuse an output path that already exists.
+fn ensure_new_file(path: &Path, hint: &str) -> Result<()> {
+    if path
+        .try_exists()
+        .with_context(|| format!("Failed to check {}", path.display()))?
+    {
+        bail!("Output {} already exists; {hint}", path.display());
+    }
+    Ok(())
+}
+
+/// Write a file that must not exist yet.
+fn write_new_file(path: &Path, data: &[u8]) -> Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(data))
+        .with_context(|| {
+            format!(
+                "Failed to write {} (existing files are not overwritten)",
+                path.display()
+            )
+        })
+}
+
+/// File names for extracted entries: flashable classes end in `.bin`, others
+/// keep their name. All names that would collide, also on case-insensitive file
+/// systems, get their entry index appended.
+fn output_names(package: &BinpkgResult, indices: &BTreeSet<usize>) -> Vec<String> {
+    let mut names: Vec<(usize, String, &str)> = indices
+        .iter()
+        .map(|&index| {
+            let entry = &package.entries[index];
+            let mut stem = if entry.name.trim().is_empty() {
+                index.to_string()
+            } else {
+                entry
+                    .name
+                    .replace(|c: char| c.is_control() || r#"/\:*?"<>|"#.contains(c), "_")
+            };
+            let mut suffix = "";
+            if !matches!(
+                entry_class(entry),
+                EntryClass::Metadata | EntryClass::Unsupported
+            ) {
+                suffix = ".bin";
+                if stem.to_ascii_lowercase().ends_with(suffix) {
+                    stem.truncate(stem.len() - suffix.len());
+                }
+            }
+            // Windows drops trailing dots and spaces; this also covers "." and "..".
+            let kept = stem.trim_end_matches(['.', ' ']).len();
+            let trailing = stem.len() - kept;
+            stem.truncate(kept);
+            stem.push_str(&"_".repeat(trailing));
+            (index, stem, suffix)
+        })
+        .collect();
+    // Repeat, because an appended index can match another entry's own name.
+    loop {
+        let full: Vec<String> = names
+            .iter()
+            .map(|(_, stem, suffix)| format!("{stem}{suffix}"))
+            .collect();
+        let mut uses = HashMap::new();
+        for name in &full {
+            *uses.entry(name.to_lowercase()).or_insert(0) += 1;
+        }
+        if uses.len() == full.len() {
+            return full;
+        }
+        for ((index, stem, _), name) in names.iter_mut().zip(&full) {
+            if uses[&name.to_lowercase()] > 1 {
+                stem.push_str(&format!("_{index}"));
+            }
+        }
+    }
+}
+
+/// Save the exact payloads of package entries of any class to files.
+/// Nothing is written if any selection is invalid, or if any output exists and
+/// `overwrite` is not set. The package itself is never overwritten.
+pub fn extract(args: &ExtractArgs) -> Result<()> {
+    let package = load_package(&args.file)?;
+    let mut indices = BTreeSet::new();
+    if args.all_entries {
+        indices.extend(0..package.entries.len());
+    } else {
+        for name in &args.entry {
+            indices.insert(unique_entry_index(&package, name)?);
+        }
+        indices.extend(&args.entry_index);
+    }
+    if let Some(index) = indices.iter().find(|&&i| i >= package.entries.len()) {
+        bail!("entry index {index} is out of range");
+    }
+    if indices.is_empty() {
+        bail!("no package entries to extract");
+    }
+    let outputs: Vec<PathBuf> = match &args.output {
+        Some(_) if indices.len() > 1 => {
+            bail!("--output supports a single entry; omit it to name files after their entries")
+        }
+        Some(output) => vec![output.clone()],
+        None => output_names(&package, &indices)
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
+    };
+    let source = fs::canonicalize(&args.file)
+        .with_context(|| format!("Failed to resolve {}", args.file.display()))?;
+    for output in &outputs {
+        if !args.overwrite {
+            ensure_new_file(output, "use --overwrite to replace it")?;
+        } else if fs::canonicalize(output).is_ok_and(|output| output == source) {
+            bail!("Output {} is the package being read", output.display());
+        }
+    }
+    for (index, output) in indices.into_iter().zip(&outputs) {
+        let entry = &package.entries[index];
+        let data = entry
+            .data
+            .as_deref()
+            .expect("load_package retains entry data");
+        if args.overwrite {
+            fs::write(output, data)
+                .with_context(|| format!("Failed to write {}", output.display()))?;
+        } else {
+            write_new_file(output, data)?;
+        }
+        log::info!(
+            "Wrote entry [{index}] {} ({} bytes) to {}",
+            entry.name,
+            data.len(),
+            output.display()
+        );
+    }
+    Ok(())
 }
 
 fn report_unsupported(package: &BinpkgResult) {
@@ -476,16 +643,7 @@ impl Job {
         let address = parse_u32(&args.address, "address")?;
         let size = parse_u32(&args.size, "size")?;
         validate_range(address, size)?;
-        if args
-            .output
-            .try_exists()
-            .with_context(|| format!("Failed to check {}", args.output.display()))?
-        {
-            bail!(
-                "Output {} already exists; choose a new file",
-                args.output.display()
-            );
-        }
+        ensure_new_file(&args.output, "choose a new file")?;
         Ok(Job::Dump {
             address,
             size,
@@ -573,19 +731,7 @@ fn run_job(session: &mut FlashSession, job: &Job) -> Result<()> {
             output,
         } => {
             let data = session.read(*address, *size)?;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(output)
-                .and_then(|mut file| file.write_all(&data).map(|()| file))
-                .with_context(|| {
-                    format!(
-                        "Failed to write {} (existing files are not overwritten)",
-                        output.display()
-                    )
-                })
-                .context(HostOutputError)?;
-            file.flush().context(HostOutputError)?;
+            write_new_file(output, &data).context(HostOutputError)?;
             log::info!("Wrote {} bytes to {}", size, output.display());
         }
     }
@@ -704,6 +850,10 @@ fn run_shell_line(
             print!("{}", inspect(&load_package(&file)?));
             return Ok(true);
         }
+        ShellCommand::Extract(args) => {
+            extract(&args)?;
+            return Ok(true);
+        }
         ShellCommand::Flash(args) => Job::flash(&args)?,
         ShellCommand::FlashImage(args) => Job::image(&args)?,
         ShellCommand::Erase(args) => Job::erase(&args)?,
@@ -813,6 +963,57 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn extracted_files_get_safe_unique_names() {
+        let entries = [
+            ("app", "AP"),
+            ("boot.BIN", "BL"),
+            ("config.json", "XPKGDCMN"),
+            ("other", "OTHER"),
+            ("../a:b", "CP"),
+            ("..", "OTHER"),
+            (" ", "PKGFLX"),
+            ("", "OTHER"),
+            ("APP", "PKGFLX"),
+            ("app_0", "AP"),
+        ]
+        .map(|(name, class)| crate::BinpkgEntry {
+            name: name.into(),
+            image_type: class.into(),
+            addr: 0,
+            flash_size: 0,
+            offset: 0,
+            image_size: 0,
+            hash: String::new(),
+            vt: 0,
+            vtsize: 0,
+            rsvd: 0,
+            pdata: 0,
+            data: None,
+        });
+        let package = BinpkgResult {
+            product_name: String::new(),
+            raw_header: vec![],
+            entries: entries.into(),
+        };
+        assert_eq!(
+            output_names(&package, &(0..10).collect()),
+            [
+                "app_0_0.bin",
+                "boot.bin",
+                "config.json",
+                "other",
+                ".._a_b.bin",
+                "__",
+                "6.bin",
+                "7",
+                "APP_8.bin",
+                "app_0_9.bin"
+            ]
+        );
+    }
+
     #[test]
     fn raw_ranges_reject_zero_and_overflow_before_device_io() {
         assert!(validate_range(0, 0).is_err());

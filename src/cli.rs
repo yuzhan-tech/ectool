@@ -1,6 +1,6 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ectool::commands::{
-    DumpArgs, EraseArgs, FlashArgs, FlashImageArgs, RAW_ADDRESS_WARNING, SHELL_HELP,
+    DumpArgs, EraseArgs, ExtractArgs, FlashArgs, FlashImageArgs, RAW_ADDRESS_WARNING, SHELL_HELP,
 };
 use std::path::PathBuf;
 
@@ -57,6 +57,8 @@ pub struct AtArgs {
 pub enum Commands {
     /// Validate a package and list every entry, including metadata
     Inspect { file: PathBuf },
+    /// Save package entries, including metadata, to files
+    Extract(ExtractArgs),
     /// Flash supported package firmware (default: BL/AP/CP/PKGFLX in package order)
     Flash {
         #[command(flatten)]
@@ -172,7 +174,14 @@ mod tests {
             .map(|subcommand| subcommand.get_name())
             .collect::<Vec<_>>();
         assert!(names.contains(&"flash"));
-        for name in ["inspect", "flash-image", "dump", "erase", "unilog"] {
+        for name in [
+            "inspect",
+            "extract",
+            "flash-image",
+            "dump",
+            "erase",
+            "unilog",
+        ] {
             assert!(names.contains(&name));
         }
         assert!(names.contains(&"shell"));
@@ -248,6 +257,34 @@ mod tests {
         } else {
             panic!("expected flash");
         }
+    }
+
+    #[test]
+    fn extract_selects_a_union_or_all_entries() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(["ectool", "extract", "package"].iter().chain(extra))
+        };
+        let cli = parse(&["--entry", "ap,cp", "--entry", "x", "--entry-index", "2,3"]).unwrap();
+        if let Commands::Extract(args) = cli.command {
+            assert_eq!(args.entry, ["ap", "cp", "x"]);
+            assert_eq!(args.entry_index, [2, 3]);
+        } else {
+            panic!("expected extract");
+        }
+        assert!(parse(&["--entry-index", "0", "--output", "out"]).is_ok());
+        for all in ["--all-entries", "-a"] {
+            assert!(parse(&[all, "--overwrite"]).is_ok());
+        }
+        for extra in [
+            &[][..],
+            &["-o", "out"],
+            &["--all-entries", "--entry", "ap"],
+            &["--all-entries", "--entry-index", "0"],
+            &["--all-entries", "-o", "out"],
+        ] {
+            assert!(parse(extra).is_err());
+        }
+        assert!(ShellLine::try_parse_from(["extract", "package", "--entry", "ap"]).is_ok());
     }
 
     #[test]

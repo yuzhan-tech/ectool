@@ -126,6 +126,22 @@ pub fn binpkg_entry_target<'a>(
     }))
 }
 
+/// Index of the only entry with this exact, case-sensitive name.
+pub(crate) fn unique_entry_index(package: &BinpkgResult, name: &str) -> Result<usize> {
+    let matches: Vec<_> = package
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.name == name)
+        .map(|(index, _)| index)
+        .collect();
+    match matches.as_slice() {
+        [] => bail!("no package entry named {name:?}"),
+        [index] => Ok(*index),
+        _ => bail!("duplicate package name {name:?} at indices {matches:?}; use --entry-index"),
+    }
+}
+
 /// Plan selected supported classes in package order.
 pub fn plan_binpkg_images(
     package: &BinpkgResult,
@@ -169,22 +185,7 @@ pub fn plan_selected_binpkg_images<'a>(
             indices: selected,
         } => {
             for name in names {
-                let matches: Vec<_> = package
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, entry)| entry.name == *name)
-                    .map(|(index, _)| index)
-                    .collect();
-                match matches.as_slice() {
-                    [] => bail!("no package entry named {name:?}"),
-                    [index] => {
-                        indices.insert(*index);
-                    }
-                    _ => bail!(
-                        "duplicate package name {name:?} at indices {matches:?}; use --entry-index"
-                    ),
-                }
+                indices.insert(unique_entry_index(package, name)?);
             }
             indices.extend(selected);
         }
